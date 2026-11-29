@@ -1,0 +1,49 @@
+const APP = 'ps1player-app-v3';
+const CDN = 'ps1player-cdn-v1';
+const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== APP && k !== CDN).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  // エミュレーター本体(CDN): 一度取れたら端末に残して、オフラインでも使えるようにする
+  if (url.hostname === 'cdn.emulatorjs.org') {
+    e.respondWith(
+      caches.open(CDN).then((cache) =>
+        cache.match(req).then((hit) => hit || fetch(req).then((res) => {
+          if (res && (res.ok || res.type === 'opaque')) cache.put(req, res.clone());
+          return res;
+        }))
+      )
+    );
+    return;
+  }
+
+  // アプリ本体: ネット優先、だめならキャッシュ(成功した応答だけ保存)
+  if (url.origin === location.origin) {
+    e.respondWith(
+      fetch(req).then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(APP).then((c) => c.put(req, copy));
+        }
+        return res;
+      }).catch(() =>
+        caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : Response.error()))
+      )
+    );
+  }
+});

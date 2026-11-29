@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#111111">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PS1プレイヤー">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>PS1プレイヤー</title>
+<style>
+  :root { --bg:#111; --panel:#1c1c1e; --line:#333; --fg:#eee; --sub:#9a9a9f; --accent:#4a90d9; --ok:#4cb26b; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font-family:-apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+
+  #home { max-width:520px; margin:0 auto; padding:24px 18px 40px; }
+  h1 { font-size:22px; margin:8px 0 4px; letter-spacing:.04em; }
+  .lead { color:var(--sub); font-size:13px; line-height:1.6; margin:0 0 20px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  .card h2 { font-size:15px; margin:0 0 6px; display:flex; align-items:center; gap:8px; }
+  .tag { font-size:11px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); color:var(--sub); font-weight:normal; }
+  .tag.ok { color:var(--ok); border-color:var(--ok); }
+  .note { color:var(--sub); font-size:12px; line-height:1.6; margin:4px 0 12px; }
+  .filename { font-size:13px; color:var(--fg); margin:0 0 12px; word-break:break-all; min-height:1.2em; }
+  button, .btn { appearance:none; border:1px solid var(--line); background:#2a2a2d; color:var(--fg);
+    font-size:15px; padding:12px 16px; border-radius:10px; width:100%; cursor:pointer; text-align:center; display:block; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.4; cursor:default; }
+  button.small { width:auto; display:inline-block; font-size:12px; padding:6px 10px; margin-left:8px; }
+  input[type=file] { display:none; }
+  input[type=checkbox] { display:inline-block; }
+  details { color:var(--sub); font-size:12px; line-height:1.7; margin-top:6px; }
+  details summary { cursor:pointer; color:var(--fg); font-size:13px; margin-bottom:6px; }
+  details ul { padding-left:18px; margin:6px 0; }
+  .warn { color:#e0a040; }
+  .row { display:flex; gap:8px; }
+  .row > * { flex:1; }
+  .msg { font-size:12px; line-height:1.6; color:var(--sub); margin:10px 0 0; min-height:1.2em; white-space:pre-line; }
+  .msg.err { color:#e07070; } .msg.good { color:var(--ok); }
+  #padbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:88px; z-index:20;
+    width:auto; padding:6px 12px; font-size:13px; background:rgba(0,0,0,.55); border-color:#555; opacity:.8; }
+
+  #stage { display:none; position:fixed; inset:0; background:#000; z-index:5; }
+  #game { width:100%; height:100%; }
+  #back { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:8px; z-index:20;
+    width:auto; padding:6px 12px; font-size:13px; background:rgba(0,0,0,.55); border-color:#555; opacity:.8; }
+  #loading { position:fixed; inset:0; z-index:10; display:none; align-items:center; justify-content:center;
+    background:#000; color:var(--sub); font-size:14px; text-align:center; padding:24px; line-height:1.8; }
+</style>
+</head>
+<body>
+
+<div id="home">
+  <h1>PS1プレイヤー</h1>
+  <p class="lead">初代プレイステーションのゲームを、ブラウザの中で動かすアプリ。<br>
+    ゲームもBIOSも付属しません。ご自身が持っているディスクから吸い出したファイルを選んでください。</p>
+
+  <div class="card">
+    <h2>① BIOS <span class="tag" id="biosTag">未設定</span></h2>
+    <p class="note">選ばなくても動きます(内蔵の代用処理)。自分のBIOSを選ぶと、そちらを優先して使います。<br>
+      OpenBIOS(オープンソース・MIT)が同梱されている場合は、自動で使います。</p>
+    <p class="filename" id="biosAuto"></p>
+    <label style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--sub);margin:0 0 12px">
+      <input type="checkbox" id="noOpen" style="display:inline-block;width:auto"> OpenBIOSを使わない(動かないゲームの切り分け用)
+    </label>
+    <p class="filename" id="biosName"></p>
+    <label class="btn" for="biosFile">BIOSファイルを選ぶ</label>
+    <input type="file" id="biosFile">
+    <button class="small" id="biosClear" style="display:none;margin:10px 0 0 0">BIOSを削除</button>
+  </div>
+
+  <div class="card">
+    <h2>② ゲーム <span class="tag" id="gameTag">未選択</span></h2>
+    <p class="note">対応: .chd / .pbp / .zip(cue+bin入り) / .iso / .img / .bin(1トラックのもの)</p>
+    <p class="filename" id="gameName"></p>
+    <label class="btn" for="gameFile">ゲームファイルを選ぶ</label>
+    <input type="file" id="gameFile">
+  </div>
+
+  <button class="primary" id="start" disabled>スタート</button>
+
+  <div class="card" style="margin-top:14px">
+    <h2>コントローラー <span class="tag" id="padTag">未接続</span></h2>
+    <p class="note">先にiPhoneの「設定 → Bluetooth」でコントローラーをペアリングしてください。つないだあと、コントローラーのボタンをどれか1つ押すと認識されます。</p>
+    <p class="filename" id="padName"></p>
+    <label style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--sub);margin:0">
+      <input type="checkbox" id="padHide" style="width:auto"> 接続中は画面の仮想パッドを隠す
+    </label>
+    <p class="note" style="margin:8px 0 0">ボタンの割り当ては、ゲーム中のメニューの「Control Settings」で変えられます。</p>
+  </div>
+
+  <div class="card">
+    <h2>セーブのバックアップ <span class="tag" id="bkTag">確認中</span></h2>
+    <p class="note">メモリーカードのセーブと、ステートセーブを1つのファイルに書き出します。端末を変えるときや、ブラウザのデータを消す前に使ってください。</p>
+    <div class="row">
+      <button id="bkMake">バックアップを作る</button>
+      <label class="btn" for="bkFile">読み込む</label>
+      <input type="file" id="bkFile" accept=".json,application/json">
+    </div>
+    <div class="row" id="bkSaveRow" style="display:none;margin-top:8px">
+      <button class="primary" id="bkShare">ファイルに保存</button>
+      <button id="bkDl">ダウンロード</button>
+    </div>
+    <p class="msg" id="bkMsg"></p>
+  </div>
+
+  <details>
+    <summary>ファイルの準備のしかた</summary>
+    <ul>
+      <li><b>.cue と .bin が分かれている</b>ときは、まとめて1つのzipにしてから選んでください(cue単体では動きません)。</li>
+      <li>複数ディスクのゲームは、ディスクごとに別ファイルで選び直します。</li>
+      <li>セーブはこの端末のブラウザ内に保存されます。ブラウザのデータを消すと一緒に消えるので、大事なセーブは「バックアップ」で書き出しておいてください。</li>
+    </ul>
+  </details>
+  <details>
+    <summary>操作・注意</summary>
+    <ul>
+      <li>スマホでは画面上の仮想パッドで操作します。Bluetoothのコントローラーも使えます(ゲーム中の左上「🎮」で仮想パッドの表示を切り替えられます)。</li>
+      <li>初回起動時だけ、エミュレーター本体をネットから読み込みます(数MB)。2回目以降は端末に残ります。</li>
+      <li class="warn">端末によっては重いゲームでコマ落ちします。ゲームのファイルは大きい(数百MB)ので、読み込みに少し時間がかかります。</li>
+      <li>著作権のあるゲームやBIOSを、配布したり他人から入手したりすることはできません。</li>
+    </ul>
+  </details>
+</div>
+
+<div id="loading">エミュレーターを読み込み中…<br>(初回は少し時間がかかります)</div>
+<div id="stage"><div id="game"></div></div>
+<button id="back" style="display:none">← 戻る</button>
+<button id="padbtn" style="display:none">🎮</button>
+
+<script>
+(function(){
+  // ---------- 端末内保存(BIOSだけ) ----------
+  var DB = 'ps1player', STORE = 'files';
+  function openDB(){
+    return new Promise(function(res, rej){
+      var r = indexedDB.open(DB, 1);
+      r.onupgradeneeded = function(){ r.result.createObjectStore(STORE); };
+      r.onsuccess = function(){ res(r.result); };
+      r.onerror = function(){ rej(r.error); };
+    });
+  }
+  function dbGet(k){ return openDB().then(function(db){ return new Promise(function(res){
+    var q = db.transaction(STORE).objectStore(STORE).get(k);
+    q.onsuccess = function(){ res(q.result); }; q.onerror = function(){ res(undefined); }; }); }).catch(function(){}); }
+  function dbSet(k, v){ return openDB().then(function(db){ return new Promise(function(res){
+    var tx = db.transaction(STORE, 'readwrite'); tx.objectStore(STORE).put(v, k); tx.oncomplete = res; tx.onerror = res; }); }).catch(function(){}); }
+  function dbDel(k){ return openDB().then(function(db){ return new Promise(function(res){
+    var tx = db.transaction(STORE, 'readwrite'); tx.objectStore(STORE).delete(k); tx.oncomplete = res; tx.onerror = res; }); }).catch(function(){}); }
+
+  var $ = function(id){ return document.getElementById(id); };
+  var bios = null, game = null, bundled = null;
+  var noOpen = false;
+  try { noOpen = localStorage.getItem('noOpenBios') === '1'; } catch(e){}
+
+  function refresh(){
+    var usingOpen = !bios && bundled && !noOpen;
+    $('biosTag').textContent = bios ? '自分のBIOS' : (usingOpen ? 'OpenBIOS' : '内蔵代用');
+    $('biosTag').className = 'tag' + ((bios || usingOpen) ? ' ok' : '');
+    $('biosAuto').textContent = usingOpen ? 'OpenBIOS(同梱)を使用します' : (bundled ? 'OpenBIOSは使用しません' : '');
+    $('noOpen').checked = noOpen;
+    $('noOpen').parentNode.style.display = bundled ? 'flex' : 'none';
+    $('biosName').textContent = bios ? bios.name : '';
+    $('biosClear').style.display = bios ? 'block' : 'none';
+    $('gameTag').textContent = game ? '選択済み' : '未選択';
+    $('gameTag').className = 'tag' + (game ? ' ok' : '');
+    $('gameName').textContent = game ? game.name + '(' + (game.size/1048576).toFixed(0) + ' MB)' : '';
+    $('start').disabled = !game;
+  }
+
+  dbGet('bios').then(function(f){ if (f) { bios = f; } refresh(); });
+  fetch('openbios.bin', {cache:'no-store'}).then(function(r){
+    if (!r.ok) throw 0; return r.blob();
+  }).then(function(b){
+    if (b.size > 100000) { bundled = b; refresh(); }
+  }).catch(function(){});
+  $('noOpen').addEventListener('change', function(e){
+    noOpen = e.target.checked;
+    try { localStorage.setItem('noOpenBios', noOpen ? '1' : '0'); } catch(e2){}
+    refresh();
+  });
+
+  $('biosFile').addEventListener('change', function(e){
+    var f = e.target.files[0]; if (!f) return;
+    bios = f; refresh();
+    dbSet('bios', f);   // File/Blobをそのまま保存
+  });
+  $('biosClear').addEventListener('click', function(){
+    bios = null; $('biosFile').value = ''; dbDel('bios'); refresh();
+  });
+  $('gameFile').addEventListener('change', function(e){
+    var f = e.target.files[0]; if (!f) return;
+    game = f; refresh();
+  });
+
+  // ---------- 起動 ----------
+  var CDN = 'https://cdn.emulatorjs.org/stable/data/';
+  $('start').addEventListener('click', function(){
+    if (!game) return;
+    $('home').style.display = 'none';
+    $('loading').style.display = 'flex';
+    $('stage').style.display = 'block';
+    $('back').style.display = 'block';
+
+    window.EJS_player = '#game';
+    window.EJS_core = 'psx';              // pcsx_rearmed
+    window.EJS_gameUrl = game;            // Fileオブジェクトをそのまま渡す
+    window.EJS_gameName = game.name.replace(/\.[^.]+$/, '');
+    if (bios) {
+      window.EJS_biosUrl = bios;
+    } else if (bundled && !noOpen) {
+      // PS1コアは scph5501.bin などの名前でBIOSを探すため、この名前で渡す
+      window.EJS_biosUrl = new File([bundled], 'scph5501.bin');
+    }
+    window.EJS_pathtodata = CDN;
+    window.EJS_startOnLoaded = true;
+    window.EJS_language = 'ja-JP';
+    window.EJS_color = '#4a90d9';
+    window.EJS_threads = false;
+    window.EJS_ready = function(){ $('loading').style.display = 'none'; };
+    window.EJS_onGameStart = function(){
+      $('loading').style.display = 'none';
+      started = true; padManual = null;
+      $('padbtn').style.display = 'block';
+      setTimeout(applyPad, 300); setTimeout(applyPad, 1500);
+    };
+
+    var s = document.createElement('script');
+    s.src = CDN + 'loader.js';
+    s.onerror = function(){
+      $('loading').innerHTML = 'エミュレーターを読み込めませんでした。<br>ネット接続を確認して、もう一度お試しください。';
+    };
+    document.body.appendChild(s);
+  });
+
+  $('back').addEventListener('click', function(){
+    if (confirm('ゲームを終了してメニューに戻りますか?\n(セーブしていない進行は失われます)')) location.reload();
+  });
+
+
+  // ---------- コントローラー ----------
+  var padHide = true;
+  try { padHide = localStorage.getItem('padHide') !== '0'; } catch(e){}
+  var started = false, padManual = null;   // padManual: null=自動 / true=隠す / false=表示
+  function pads(){
+    var out = [];
+    try {
+      var l = navigator.getGamepads ? navigator.getGamepads() : [];
+      for (var i = 0; i < l.length; i++) if (l[i] && l[i].connected) out.push(l[i]);
+    } catch(e){}
+    return out;
+  }
+  function refreshPad(){
+    var p = pads();
+    $('padTag').textContent = p.length ? '接続中' : '未接続';
+    $('padTag').className = 'tag' + (p.length ? ' ok' : '');
+    $('padName').textContent = p.map(function(x){ return x.id; }).join(' / ');
+    $('padHide').checked = padHide;
+  }
+  function setPadVisible(show){
+    var el = document.querySelector('.ejs_virtualGamepad_parent');
+    if (el) el.style.display = show ? '' : 'none';
+  }
+  function applyPad(){
+    if (!started) return;
+    if (padManual !== null) { setPadVisible(!padManual); return; }
+    if (padHide && pads().length) setPadVisible(false);
+    else if (!pads().length && ('ontouchstart' in window)) setPadVisible(true);
+  }
+  window.addEventListener('gamepadconnected', function(){ refreshPad(); applyPad(); });
+  window.addEventListener('gamepaddisconnected', function(){ refreshPad(); applyPad(); });
+  $('padHide').addEventListener('change', function(e){
+    padHide = e.target.checked;
+    try { localStorage.setItem('padHide', padHide ? '1' : '0'); } catch(e2){}
+  });
+  $('padbtn').addEventListener('click', function(){
+    var el = document.querySelector('.ejs_virtualGamepad_parent');
+    var hidden = el ? el.style.display === 'none' : false;
+    padManual = !hidden;       // 今表示中なら隠す、隠れていれば表示
+    applyPad();
+  });
+  setInterval(function(){ if (!started) refreshPad(); else applyPad(); }, 1000);
+  refreshPad();
+
+  // ---------- セーブのバックアップ ----------
+  // メモリーカード: IndexedDB "/data/saves"(エミュレーターのファイル領域)
+  // ステート    : IndexedDB "EmulatorJS-states"
+  var BK_DBS = ['/data/saves', 'EmulatorJS-states'];
+  var KEYS_REC = '?EJS_KEYS!';
+
+  function b64(u8){
+    var s = '', CH = 0x8000;
+    for (var i = 0; i < u8.length; i += CH) s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+    return btoa(s);
+  }
+  function unb64(s){
+    var b = atob(s), u = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    return u;
+  }
+  function blobToU8(b){
+    return new Promise(function(res, rej){
+      var fr = new FileReader();
+      fr.onload = function(){ res(new Uint8Array(fr.result)); };
+      fr.onerror = function(){ rej(fr.error); };
+      fr.readAsArrayBuffer(b);
+    });
+  }
+  async function enc(v){
+    if (v instanceof Uint8Array) return {$:'u8', d:b64(v)};
+    if (v instanceof ArrayBuffer) return {$:'ab', d:b64(new Uint8Array(v))};
+    if (ArrayBuffer.isView(v)) return {$:'u8', d:b64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength))};
+    if (typeof Blob !== 'undefined' && v instanceof Blob) return {$:'blob', t:v.type, d:b64(await blobToU8(v))};
+    if (v instanceof Date) return {$:'date', d:v.getTime()};
+    if (Array.isArray(v)) { var a = []; for (var i = 0; i < v.length; i++) a.push(await enc(v[i])); return a; }
+    if (v && typeof v === 'object') { var o = {}; for (var k in v) o[k] = await enc(v[k]); return {$:'obj', d:o}; }
+    return v;
+  }
+  function dec(v){
+    if (Array.isArray(v)) return v.map(dec);
+    if (v && typeof v === 'object') {
+      switch (v.$) {
+        case 'u8': return unb64(v.d);
+        case 'ab': return unb64(v.d).buffer;
+        case 'blob': return new Blob([unb64(v.d)], {type: v.t || ''});
+        case 'date': return new Date(v.d);
+        case 'obj': var o = {}; for (var k in v.d) o[k] = dec(v.d[k]); return o;
+      }
+    }
+    return v;
+  }
+
+  // 存在するときだけ開く(なければ作らずに null)
+  function openExisting(name){
+    return new Promise(function(res){
+      if (!window.indexedDB) return res(null);
+      var r = indexedDB.open(name);
+      r.onupgradeneeded = function(){ try { r.transaction.abort(); } catch(e){} };
+      r.onsuccess = function(){ res(r.result); };
+      r.onerror = function(){ res(null); };
+      r.onblocked = function(){ res(null); };
+    });
+  }
+  // 指定バージョンで開き、足りないストアを作る
+  function openWithStores(name, version, stores){
+    return new Promise(function(res, rej){
+      var r = indexedDB.open(name, version);
+      r.onupgradeneeded = function(){
+        var db = r.result;
+        stores.forEach(function(st){
+          if (db.objectStoreNames.contains(st.name)) return;
+          var os = db.createObjectStore(st.name, st.keyPath != null ? {keyPath: st.keyPath, autoIncrement: !!st.autoIncrement} : (st.autoIncrement ? {autoIncrement:true} : undefined));
+          (st.indexes || []).forEach(function(ix){
+            try { os.createIndex(ix.name, ix.keyPath, {unique: !!ix.unique, multiEntry: !!ix.multiEntry}); } catch(e){}
+          });
+        });
+      };
+      r.onsuccess = function(){ res(r.result); };
+      r.onerror = function(){ rej(r.error); };
+      r.onblocked = function(){ rej(new Error('blocked')); };
+    });
+  }
+  function storeMeta(os){
+    var idx = [];
+    Array.prototype.forEach.call(os.indexNames, function(n){
+      var ix = os.index(n);
+      idx.push({name:n, keyPath:ix.keyPath, unique:ix.unique, multiEntry:ix.multiEntry});
+    });
+    return {name:os.name, keyPath:os.keyPath, autoIncrement:os.autoIncrement, indexes:idx};
+  }
+  function readAll(db, name){
+    return new Promise(function(res, rej){
+      var out = [], tx = db.transaction(name, 'readonly');
+      var c = tx.objectStore(name).openCursor();
+      c.onsuccess = function(e){
+        var cur = e.target.result;
+        if (cur) { out.push({k:cur.key, v:cur.value}); cur.continue(); } else res(out);
+      };
+      c.onerror = function(){ rej(c.error); };
+    });
+  }
+  function isSaveKey(k){ return /\.[A-Za-z0-9]+$/.test(String(k).split('/').pop()); }
+
+  async function makeBackup(){
+    var dbs = [];
+    for (var i = 0; i < BK_DBS.length; i++) {
+      var db = await openExisting(BK_DBS[i]);
+      if (!db) continue;
+      var stores = [], names = Array.prototype.slice.call(db.objectStoreNames);
+      for (var j = 0; j < names.length; j++) {
+        var meta = storeMeta(db.transaction(names[j], 'readonly').objectStore(names[j]));
+        var rows = await readAll(db, names[j]);
+        meta.entries = [];
+        for (var n = 0; n < rows.length; n++) meta.entries.push({k: await enc(rows[n].k), v: await enc(rows[n].v)});
+        stores.push(meta);
+      }
+      dbs.push({name:BK_DBS[i], version:db.version, stores:stores});
+      db.close();
+    }
+    return {app:'ps1player', format:1, created:Date.now(), dbs:dbs};
+  }
+  function countBackup(obj){
+    var saves = 0, states = 0;
+    (obj.dbs || []).forEach(function(d){
+      (d.stores || []).forEach(function(st){
+        (st.entries || []).forEach(function(e){
+          var k = dec(e.k);
+          if (d.name === '/data/saves') { if (isSaveKey(k) && e.v && e.v.$ === 'obj' && e.v.d && e.v.d.contents) saves++; }
+          else if (k !== KEYS_REC) states++;
+        });
+      });
+    });
+    return {saves:saves, states:states};
+  }
+  async function restoreBackup(obj){
+    if (!obj || obj.app !== 'ps1player' || !Array.isArray(obj.dbs)) throw new Error('このアプリのバックアップではありません');
+    var total = 0;
+    for (var i = 0; i < obj.dbs.length; i++) {
+      var d = obj.dbs[i];
+      if (BK_DBS.indexOf(d.name) < 0) continue;
+      var db = await openExisting(d.name);
+      if (!db) {
+        db = await openWithStores(d.name, d.version || 1, d.stores);
+      } else {
+        var missing = d.stores.filter(function(st){ return !db.objectStoreNames.contains(st.name); });
+        if (missing.length) {
+          var ver = db.version + 1; db.close();
+          db = await openWithStores(d.name, ver, missing);
+        }
+      }
+      for (var j = 0; j < d.stores.length; j++) total += await putAll(db, d.stores[j]);
+      db.close();
+    }
+    return total;
+  }
+  function putAll(db, st){
+    return new Promise(function(res, rej){
+      var tx = db.transaction(st.name, 'readwrite'), os = tx.objectStore(st.name), n = 0;
+      st.entries.forEach(function(e){
+        var k = dec(e.k), v = dec(e.v);
+        if (k === KEYS_REC && Array.isArray(v)) {      // ステート一覧は既存とまとめる
+          var g = os.get(k);
+          g.onsuccess = function(){
+            var cur = Array.isArray(g.result) ? g.result : [];
+            v.forEach(function(x){ if (cur.indexOf(x) < 0) cur.push(x); });
+            os.put(cur, k);
+          };
+        } else if (os.keyPath != null) os.put(v); else os.put(v, k);
+        n++;
+      });
+      tx.oncomplete = function(){ res(n); };
+      tx.onerror = tx.onabort = function(){ rej(tx.error || new Error('書き込みに失敗しました')); };
+    });
+  }
+  async function summarize(){
+    var saves = 0, states = 0, db;
+    db = await openExisting('/data/saves');
+    if (db) {
+      if (db.objectStoreNames.contains('FILE_DATA')) {
+        var rows = await readAllKeys(db, 'FILE_DATA');
+        saves = rows.filter(isSaveKey).length;
+      }
+      db.close();
+    }
+    db = await openExisting('EmulatorJS-states');
+    if (db) {
+      if (db.objectStoreNames.contains('states')) {
+        var ks = await readAllKeys(db, 'states');
+        states = ks.filter(function(k){ return k !== KEYS_REC; }).length;
+      }
+      db.close();
+    }
+    return {saves:saves, states:states};
+  }
+  function readAllKeys(db, name){
+    return new Promise(function(res){
+      var r = db.transaction(name, 'readonly').objectStore(name).getAllKeys();
+      r.onsuccess = function(){ res(r.result || []); };
+      r.onerror = function(){ res([]); };
+    });
+  }
+
+  var bkFile = null;
+  function msg(t, cls){ $('bkMsg').textContent = t; $('bkMsg').className = 'msg' + (cls ? ' ' + cls : ''); }
+  function refreshBk(){
+    summarize().then(function(c){
+      $('bkTag').textContent = 'メモリーカード ' + c.saves + ' / ステート ' + c.states;
+      $('bkTag').className = 'tag' + ((c.saves + c.states) ? ' ok' : '');
+    }).catch(function(){ $('bkTag').textContent = '確認できません'; });
+  }
+  function stamp(){
+    var d = new Date(), z = function(n){ return ('0' + n).slice(-2); };
+    return d.getFullYear() + z(d.getMonth()+1) + z(d.getDate()) + '-' + z(d.getHours()) + z(d.getMinutes());
+  }
+  $('bkMake').addEventListener('click', async function(){
+    $('bkMake').disabled = true; $('bkSaveRow').style.display = 'none'; bkFile = null;
+    msg('バックアップを作っています…');
+    try {
+      var obj = await makeBackup(), c = countBackup(obj);
+      if (!c.saves && !c.states) { msg('バックアップするセーブがまだありません。ゲームでセーブしてから試してください。'); return; }
+      var json = JSON.stringify(obj);
+      bkFile = new File([json], 'ps1-save-backup-' + stamp() + '.json', {type:'application/json'});
+      var canShare = !!(navigator.canShare && navigator.canShare({files:[bkFile]}));
+      $('bkShare').style.display = canShare ? '' : 'none';
+      $('bkSaveRow').style.display = 'flex';
+      msg('作成しました(メモリーカード ' + c.saves + '件 / ステート ' + c.states + '件、' + (bkFile.size/1048576).toFixed(1) + ' MB)。\n「ファイルに保存」から、ファイルアプリなど安全な場所に保存してください。', 'good');
+    } catch(e) {
+      msg('バックアップを作れませんでした: ' + (e && e.message ? e.message : e), 'err');
+    } finally { $('bkMake').disabled = false; }
+  });
+  $('bkShare').addEventListener('click', function(){
+    if (!bkFile) return;
+    navigator.share({files:[bkFile], title:'PS1プレイヤーのセーブバックアップ'}).catch(function(){});
+  });
+  $('bkDl').addEventListener('click', function(){
+    if (!bkFile) return;
+    var u = URL.createObjectURL(bkFile), a = document.createElement('a');
+    a.href = u; a.download = bkFile.name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(u); }, 10000);
+  });
+  $('bkFile').addEventListener('change', async function(e){
+    var f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    try {
+      msg('バックアップを読み込んでいます…');
+      var obj = JSON.parse(await f.text()), c = countBackup(obj);
+      if (obj.app !== 'ps1player') throw new Error('このアプリのバックアップではありません');
+      var when = obj.created ? new Date(obj.created).toLocaleString('ja-JP') : '不明';
+      if (!confirm('バックアップ(' + when + ' 作成)を読み込みます。\nメモリーカード ' + c.saves + '件 / ステート ' + c.states + '件\n\n同じ名前のセーブは上書きされます。よろしいですか?')) { msg('読み込みを取りやめました。'); return; }
+      await restoreBackup(obj);
+      msg('読み込みました。ゲームを起動すると、セーブが使えます。', 'good');
+      refreshBk();
+    } catch(err) {
+      msg('読み込めませんでした: ' + (err && err.message ? err.message : err), 'err');
+    }
+  });
+  refreshBk();
+  window.__ps1 = {makeBackup:makeBackup, restoreBackup:restoreBackup, countBackup:countBackup, summarize:summarize};
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function(){ navigator.serviceWorker.register('sw.js').catch(function(){}); });
+  }
+  refresh();
+})();
+</script>
+</body>
+</html>
