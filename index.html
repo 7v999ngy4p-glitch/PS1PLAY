@@ -48,6 +48,9 @@
   .chk.warn { border-color:#e0a040; } .chk.warn b { color:#e0a040; }
   .chk.bad { border-color:#e07070; } .chk.bad b { color:#e07070; }
   .chk ul { margin:6px 0; padding-left:18px; color:var(--sub); font-size:12px; word-break:break-all; }
+  #logbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:150px; z-index:1000; width:auto; padding:8px 12px; font-size:12px; opacity:.75; }
+  #logbox { display:none; position:fixed; inset:0; z-index:2000; background:#000e; padding:calc(env(safe-area-inset-top) + 12px) 12px 12px; overflow:auto; }
+  #logbox pre { white-space:pre-wrap; word-break:break-all; font:11px/1.5 ui-monospace,Menlo,monospace; color:#ddd; user-select:text; -webkit-user-select:text; }
   #padbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:88px; z-index:20;
     width:auto; padding:6px 12px; font-size:13px; background:rgba(0,0,0,.55); border-color:#555; opacity:.8; }
 
@@ -93,6 +96,13 @@
   <button class="primary" id="start" disabled>スタート</button>
 
   <div class="card" style="margin-top:14px">
+    <h2>動かないとき</h2>
+    <p class="note">まず動作テストを試してください。<b>緑の四角が出て、右の四角が点滅すれば</b>、この端末とアプリは正常です。原因はゲーム側に絞れます。<br>
+      ゲームが真っ暗なときは、1分ほど待ってから左上の「記録」を押すと、裏で何が起きているか見られます。</p>
+    <button id="selftest">動作テスト</button>
+  </div>
+
+  <div class="card">
     <h2>コントローラー <span class="tag" id="padTag">未接続</span></h2>
     <p class="note">先にiPhoneの「設定 → Bluetooth」でコントローラーをペアリングしてください。つないだあと、コントローラーのボタンをどれか1つ押すと認識されます。</p>
     <p class="filename" id="padName"></p>
@@ -141,6 +151,8 @@
 <div id="stage"><div id="game"></div></div>
 <button id="back" style="display:none">← 戻る</button>
 <button id="padbtn" style="display:none">🎮</button>
+<button id="logbtn" style="display:none">記録</button>
+<div id="logbox"><div class="row"><button id="logCopy">コピー</button><button id="logClose">閉じる</button></div><pre id="logText"></pre></div>
 
 <script src="disccheck.js"></script>
 <script>
@@ -205,7 +217,7 @@
   });
   $('gameFile').addEventListener('change', function(e){
     var f = e.target.files[0]; if (!f) return;
-    game = f; refresh();
+    game = f; lastCheck = null; refresh();
     chkRun++; $('chk').style.display = 'block'; $('chk').disabled = false;
     $('chk').textContent = 'データを診断する'; $('chkOut').style.display = 'none';
   });
@@ -232,7 +244,38 @@
       r = {level:'bad', title:'診断できませんでした', lines:[e && e.message ? e.message : String(e)], next:''};
     }
     if (run !== chkRun) return;
-    showCheck(r); $('chk').disabled = false; $('chk').textContent = 'もう一度診断する';
+    lastCheck = r; showCheck(r); $('chk').disabled = false; $('chk').textContent = 'もう一度診断する';
+  });
+
+  // ---------- 記録(動かないときの原因調べ用) ----------
+  var log = [], lastCheck = null, usedBios = '';
+  function addLog(m){ m = String(m).trim(); if (!m) return; if (log.length && log[log.length-1].t === m) { log[log.length-1].n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 600) log.splice(150, 1); }
+  ['log','warn','error'].forEach(function(k){
+    var o = console[k]; console[k] = function(){ if (window.EJS_player) addLog(Array.prototype.map.call(arguments, function(x){ return x && x.message ? x.message : x; }).join(' ')); return o.apply(console, arguments); };
+  });
+  window.addEventListener('error', function(e){ addLog('ERROR ' + (e.message || '')); });
+  window.addEventListener('unhandledrejection', function(e){ addLog('ERROR ' + (e.reason && e.reason.message || e.reason)); });
+  function frames(){ try { return window.EJS_emulator.gameManager.getFrameNum(); } catch(e) { return -1; } }
+  async function logReport(){
+    var a = frames(); await new Promise(function(r){ setTimeout(r, 1000); }); var b = frames();
+    var key = log.filter(function(l){ return /bios|psx|exe |cd-?rom|cdr|track|disc|region|label|ERROR|abort|memory|fail|unhandled|hle/i.test(l.t) && !/invalid core option|emulator\.min|psxMap|playlist|shader/i.test(l.t); });
+    var f = function(l){ return l.t + (l.n > 1 ? '  (x' + l.n + ')' : ''); };
+    return ['PS1プレイヤー v6 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
+      '診断: ' + (lastCheck ? lastCheck.title + ' / ' + lastCheck.lines.join(' / ') : 'していない'),
+      '動作: ' + (b < 0 ? 'エミュレーターが応答していません' : '1秒に ' + (b - a) + ' コマ(合計 ' + b + ')'),
+      '端末: ' + navigator.userAgent, '', '--- 要点 ---'].concat(key.slice(0, 40).map(f), ['', '--- 最後の部分 ---'], log.slice(-25).map(f)).join('\n');
+  }
+  $('logbtn').addEventListener('click', async function(){ $('logbox').style.display = 'block'; $('logText').textContent = '調べています…'; $('logText').textContent = await logReport(); });
+  $('logClose').addEventListener('click', function(){ $('logbox').style.display = 'none'; });
+  $('logCopy').addEventListener('click', function(){
+    navigator.clipboard.writeText($('logText').textContent).then(function(){ $('logCopy').textContent = 'コピーしました'; setTimeout(function(){ $('logCopy').textContent = 'コピー'; }, 1500); }, function(){ $('logCopy').textContent = '長押しで選択してください'; });
+  });
+  $('selftest').addEventListener('click', async function(){
+    var b = $('selftest'); b.disabled = true; b.textContent = '準備中…';
+    try {
+      var q = await fetch('selftest.zip'); if (!q.ok) throw 0;
+      game = new File([await q.blob()], 'selftest.zip'); lastCheck = null; refresh(); $('start').click();
+    } catch(e) { b.disabled = false; b.textContent = '読み込めませんでした。もう一度試す'; }
   });
 
   // ---------- 起動 ----------
@@ -244,6 +287,7 @@
     $('loading').style.display = 'flex';
     $('stage').style.display = 'block';
     $('back').style.display = 'block';
+    $('logbtn').style.display = 'block';
 
     window.EJS_player = '#game';
     window.EJS_core = 'psx';              // pcsx_rearmed
@@ -255,6 +299,7 @@
     if (useBios) {
       window.EJS_externalFiles = { '/scph5501.bin': useBios };
     }
+    usedBios = bios ? '自分のBIOS (' + bios.size + ' バイト)' : (useBios ? 'OpenBIOS' : '内蔵代用');
     window.EJS_pathtodata = CDN;
     window.EJS_startOnLoaded = true;
     window.EJS_language = 'ja-JP';
@@ -265,6 +310,7 @@
       $('loading').style.display = 'none';
       // コアはゲームと同じ場所のBIOSを探すので、zip内のフォルダにゲームがあるときはそこにも置く
       var E = window.EJS_emulator;
+      if (E) E.debug = true;   // コアの記録を出させる
       if (!E || !biosBytes || typeof E.startGame !== 'function') return;
       var start = E.startGame;
       E.startGame = function(){
