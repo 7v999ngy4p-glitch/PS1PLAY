@@ -42,6 +42,12 @@
   .row > * { flex:1; }
   .msg { font-size:12px; line-height:1.6; color:var(--sub); margin:10px 0 0; min-height:1.2em; white-space:pre-line; }
   .msg.err { color:#e07070; } .msg.good { color:var(--ok); }
+  .chk { margin-top:12px; border:1px solid var(--line); border-radius:10px; padding:12px; font-size:13px; line-height:1.7; }
+  .chk b { display:block; font-size:14px; }
+  .chk.ok { border-color:var(--ok); } .chk.ok b { color:var(--ok); }
+  .chk.warn { border-color:#e0a040; } .chk.warn b { color:#e0a040; }
+  .chk.bad { border-color:#e07070; } .chk.bad b { color:#e07070; }
+  .chk ul { margin:6px 0; padding-left:18px; color:var(--sub); font-size:12px; word-break:break-all; }
   #padbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:88px; z-index:20;
     width:auto; padding:6px 12px; font-size:13px; background:rgba(0,0,0,.55); border-color:#555; opacity:.8; }
 
@@ -62,8 +68,8 @@
 
   <div class="card">
     <h2>① BIOS <span class="tag" id="biosTag">未設定</span></h2>
-    <p class="note">選ばなくても動きます(内蔵の代用処理)。自分のBIOSを選ぶと、そちらを優先して使います。<br>
-      OpenBIOS(オープンソース・MIT)が同梱されている場合は、自動で使います。</p>
+    <p class="note">何もしなくて大丈夫です。同梱のOpenBIOS(オープンソース)を自動で使います。<br>
+      自分のBIOSを選ぶと、そちらを優先して使います。</p>
     <p class="filename" id="biosAuto"></p>
     <label style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--sub);margin:0 0 12px">
       <input type="checkbox" id="noOpen" style="display:inline-block;width:auto"> OpenBIOSを使わない(動かないゲームの切り分け用)
@@ -80,6 +86,8 @@
     <p class="filename" id="gameName"></p>
     <label class="btn" for="gameFile">ゲームファイルを選ぶ</label>
     <input type="file" id="gameFile">
+    <button id="chk" style="display:none;margin-top:8px">データを診断する</button>
+    <div id="chkOut" class="chk" style="display:none" aria-live="polite"></div>
   </div>
 
   <button class="primary" id="start" disabled>スタート</button>
@@ -112,6 +120,7 @@
   <details>
     <summary>ファイルの準備のしかた</summary>
     <ul>
+      <li><b>ディスクから吸い出すとき:</b> CDドライブのあるWindows PCで <a href="ps1dump.zip" style="color:var(--accent)">PS1吸い出し(Windows用アプリ)</a> を使うと、このアプリでそのまま選べるzipができます。</li>
       <li><b>.cue と .bin が分かれている</b>ときは、まとめて1つのzipにしてから選んでください(cue単体では動きません)。</li>
       <li>複数ディスクのゲームは、ディスクごとに別ファイルで選び直します。</li>
       <li>セーブはこの端末のブラウザ内に保存されます。ブラウザのデータを消すと一緒に消えるので、大事なセーブは「バックアップ」で書き出しておいてください。</li>
@@ -133,6 +142,7 @@
 <button id="back" style="display:none">← 戻る</button>
 <button id="padbtn" style="display:none">🎮</button>
 
+<script src="disccheck.js"></script>
 <script>
 (function(){
   // ---------- 端末内保存(BIOSだけ) ----------
@@ -196,12 +206,40 @@
   $('gameFile').addEventListener('change', function(e){
     var f = e.target.files[0]; if (!f) return;
     game = f; refresh();
+    chkRun++; $('chk').style.display = 'block'; $('chk').disabled = false;
+    $('chk').textContent = 'データを診断する'; $('chkOut').style.display = 'none';
+  });
+
+  // ---------- データの診断 ----------
+  var chkRun = 0;
+  function showCheck(r){
+    var o = $('chkOut'); o.className = 'chk ' + r.level; o.textContent = ''; o.style.display = 'block';
+    var b = document.createElement('b'); b.textContent = r.title; o.appendChild(b);
+    if (r.lines.length) {
+      var ul = document.createElement('ul');
+      r.lines.forEach(function(t){ var li = document.createElement('li'); li.textContent = t; ul.appendChild(li); });
+      o.appendChild(ul);
+    }
+    if (r.next) { var d = document.createElement('div'); d.textContent = r.next; o.appendChild(d); }
+  }
+  $('chk').addEventListener('click', async function(){
+    if (!game) return;
+    var run = ++chkRun, r;
+    $('chk').disabled = true; $('chkOut').style.display = 'none'; $('chk').textContent = '診断中…';
+    try {
+      r = await DiscCheck.check(game, function(p){ if (run === chkRun) $('chk').textContent = '診断中… ' + Math.floor(p * 100) + '%'; });
+    } catch(e) {
+      r = {level:'bad', title:'診断できませんでした', lines:[e && e.message ? e.message : String(e)], next:''};
+    }
+    if (run !== chkRun) return;
+    showCheck(r); $('chk').disabled = false; $('chk').textContent = 'もう一度診断する';
   });
 
   // ---------- 起動 ----------
   var CDN = 'https://cdn.emulatorjs.org/stable/data/';
-  $('start').addEventListener('click', function(){
+  $('start').addEventListener('click', async function(){
     if (!game) return;
+    $('start').disabled = true; chkRun++;
     $('home').style.display = 'none';
     $('loading').style.display = 'flex';
     $('stage').style.display = 'block';
@@ -211,18 +249,32 @@
     window.EJS_core = 'psx';              // pcsx_rearmed
     window.EJS_gameUrl = game;            // Fileオブジェクトをそのまま渡す
     window.EJS_gameName = game.name.replace(/\.[^.]+$/, '');
-    if (bios) {
-      window.EJS_biosUrl = bios;
-    } else if (bundled && !noOpen) {
-      // PS1コアは scph5501.bin などの名前でBIOSを探すため、この名前で渡す
-      window.EJS_biosUrl = new File([bundled], 'scph5501.bin');
+    // BIOSは EJS_biosUrl にFileを渡すと起動が止まるため、externalFiles で直接置く。
+    // PS1コアは scph5501.bin などの名前でBIOSを探す。
+    var useBios = bios || (bundled && !noOpen ? bundled : null);
+    if (useBios) {
+      window.EJS_externalFiles = { '/scph5501.bin': useBios };
     }
     window.EJS_pathtodata = CDN;
     window.EJS_startOnLoaded = true;
     window.EJS_language = 'ja-JP';
     window.EJS_color = '#4a90d9';
     window.EJS_threads = false;
-    window.EJS_ready = function(){ $('loading').style.display = 'none'; };
+    var biosBytes = useBios ? new Uint8Array(await useBios.arrayBuffer()) : null;
+    window.EJS_ready = function(){
+      $('loading').style.display = 'none';
+      // コアはゲームと同じ場所のBIOSを探すので、zip内のフォルダにゲームがあるときはそこにも置く
+      var E = window.EJS_emulator;
+      if (!E || !biosBytes || typeof E.startGame !== 'function') return;
+      var start = E.startGame;
+      E.startGame = function(){
+        try {
+          var dir = String(E.fileName).replace(/[^\/]*$/, '');
+          if (dir) E.gameManager.FS.writeFile('/' + dir + 'scph5501.bin', biosBytes);
+        } catch(e){}
+        return start.apply(E, arguments);
+      };
+    };
     window.EJS_onGameStart = function(){
       $('loading').style.display = 'none';
       started = true; padManual = null;

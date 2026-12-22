@@ -1,0 +1,237 @@
+// PS1ディスクイメージの診断。すべて端末内で処理し、どこにも送信しない。
+// メモリを節約するため、ファイルは少しずつ読んで捨てる。
+(function(g){
+  'use strict';
+  var RAW = 2352, KEEP = 3000;
+  var TAB = new Uint32Array(256);
+  for (var i = 0; i < 256; i++) { var c = i; for (var k = 0; k < 8; k++) c = (c >>> 1) ^ ((c & 1) ? 0xD8018001 : 0); TAB[i] = c >>> 0; }
+  function edc(b, from, to){ var c = 0; for (var i = from; i < to; i++) c = (c >>> 8) ^ TAB[(c ^ b[i]) & 255]; return c >>> 0; }
+  function u32(b, o){ return (b[o] | b[o+1] << 8 | b[o+2] << 16 | b[o+3] << 24) >>> 0; }
+  function u16(b, o){ return b[o] | b[o+1] << 8; }
+  function bcd(x){ return (x >> 4) * 10 + (x & 15); }
+  function ascii(b, o, n){ var s = ''; for (var i = 0; i < n && o + i < b.length; i++) s += String.fromCharCode(b[o+i]); return s; }
+  function hasSync(b, o){
+    if (b[o] !== 0 || b[o+11] !== 0) return false;
+    for (var i = 1; i < 11; i++) if (b[o+i] !== 255) return false;
+    return true;
+  }
+  function text(u8){
+    try { return new TextDecoder('utf-8', {fatal:true}).decode(u8); }
+    catch(e) { return new TextDecoder('shift_jis').decode(u8); }
+  }
+  async function bytes(blob){ return new Uint8Array(await blob.arrayBuffer()); }
+  function base(p){ return p.split(/[\\/]/).pop(); }
+  function ext(p){ var m = /\.([^.\/]+)$/.exec(p); return m ? m[1].toLowerCase() : ''; }
+
+  // ---------- zip ----------
+  async function openZip(file){
+    var n = Math.min(file.size, 65557), t = await bytes(file.slice(file.size - n)), e = -1;
+    for (var i = t.length - 22; i >= 0; i--) if (u32(t, i) === 0x06054b50) { e = i; break; }
+    if (e < 0) throw new Error('zipが途中で切れているか、壊れています');
+    var count = u16(t, e+10), size = u32(t, e+12), off = u32(t, e+16);
+    if (off === 0xffffffff || off + size > file.size) throw new Error('対応していない形式のzipか、壊れたzipです');
+    var d = await bytes(file.slice(off, off + size)), p = 0, out = [];
+    for (var j = 0; j < count; j++) {
+      if (u32(d, p) !== 0x02014b50) throw new Error('zipの目次が壊れています');
+      var nl = u16(d, p+28), name = text(d.subarray(p+46, p+46+nl));
+      out.push(zipEntry(file, name, u16(d, p+10), u32(d, p+20), u32(d, p+24), u32(d, p+42), u16(d, p+8)));
+      p += 46 + nl + u16(d, p+30) + u16(d, p+32);
+    }
+    return out.filter(function(x){ return !/\/$/.test(x.name) && !/^__MACOSX\//.test(x.name); });
+  }
+  function zipEntry(file, name, method, csize, size, lho, flags){
+    return { name:name, size:size, stream: async function(){
+      if (flags & 1) throw new Error('パスワード付きのzipは読めません');
+      var h = await bytes(file.slice(lho, lho + 30));
+      if (u32(h, 0) !== 0x04034b50) throw new Error('zipの中身が壊れています');
+      var s = lho + 30 + u16(h, 26) + u16(h, 28), b = file.slice(s, s + csize);
+      if (method === 0) return chunks(b);
+      if (method !== 8) throw new Error('対応していない圧縮方式のzipです');
+      if (typeof DecompressionStream === 'undefined') throw new Error('このiOSではzipの中を診断できません(iOS 16.4以降が必要です)');
+      return reader(b.stream().pipeThrough(new DecompressionStream('deflate-raw')));
+    } };
+  }
+  function chunks(blob){
+    var pos = 0, STEP = 2352 * 1024;
+    return { next: async function(){
+      if (pos >= blob.size) return null;
+      var u = await bytes(blob.slice(pos, pos + STEP)); pos += STEP; return u;
+    }, stop: function(){} };
+  }
+  function reader(stream){
+    var r = stream.getReader();
+    return { next: async function(){ var x = await r.read(); return x.done ? null : x.value; },
+             stop: function(){ r.cancel().catch(function(){}); } };
+  }
+  async function readAll(entry){
+    var s = await entry.stream(), a = [], x; while ((x = await s.next())) a.push(x);
+    return bytes(new Blob(a));
+  }
+
+  // ---------- cue ----------
+  function parseCue(t){
+    var files = [], f = null, tr = null;
+    t.split(/\r?\n/).forEach(function(line){
+      var m;
+      if ((m = /^\s*FILE\s+(?:"([^"]*)"|(\S+))/i.exec(line))) { f = {name: m[1] || m[2], tracks: []}; files.push(f); }
+      else if (f && (m = /^\s*TRACK\s+(\d+)\s+(\S+)/i.exec(line))) { tr = {no:+m[1], type:m[2].toUpperCase(), index:{}}; f.tracks.push(tr); }
+      else if (tr && (m = /^\s*INDEX\s+(\d+)\s+(\d+):(\d+):(\d+)/i.exec(line))) tr.index[+m[1]] = (+m[2]*60 + +m[3])*75 + +m[4];
+    });
+    return files;
+  }
+
+  // ---------- セクタの検査 ----------
+  function Scanner(limit, pregap){
+    this.limit = limit; this.pregap = pregap; this.i = 0;
+    this.bad = 0; this.nosync = 0; this.zero = 0; this.shift = 0; this.firstBad = -1; this.mode = 0;
+    this.kept = {}; this.want = {}; this.rest = new Uint8Array(0);
+  }
+  Scanner.prototype.push = function(u){
+    if (this.rest.length) { var j = new Uint8Array(this.rest.length + u.length); j.set(this.rest); j.set(u, this.rest.length); u = j; }
+    var p = 0;
+    for (; p + RAW <= u.length && this.i < this.limit; p += RAW) this.sector(u, p);
+    this.rest = u.slice(p, p + RAW);
+  };
+  Scanner.prototype.mark = function(){ if (this.firstBad < 0) this.firstBad = this.i; };
+  Scanner.prototype.sector = function(b, o){
+    var i = this.i;
+    if (!hasSync(b, o)) {
+      if (this.lastSync === i - 1) this.snap = [this.nosync, this.zero, this.firstBad];
+      if (!(this.pregap && i >= this.limit - 152)) {
+        var z = true; for (var k = 0; k < RAW; k += 8) if (b[o+k]) { z = false; break; }
+        if (z) this.zero++; else this.nosync++;
+        this.mark();
+      }
+    } else {
+      this.lastSync = i;
+      var lba = (bcd(b[o+12])*60 + bcd(b[o+13]))*75 + bcd(b[o+14]) - 150, mode = b[o+15], ok = true;
+      if (!this.mode) this.mode = mode;
+      if (lba !== i) { this.shift++; this.mark(); }
+      var s = b.subarray(o, o + RAW);
+      if (mode === 2) {
+        if (s[18] & 0x20) { var e = u32(s, 2348); ok = e === 0 || e === edc(s, 16, 2348); }
+        else ok = u32(s, 2072) === edc(s, 16, 2072);
+      } else if (mode === 1) ok = u32(s, 2064) === edc(s, 0, 2064);
+      if (!ok) { this.bad++; this.mark(); }
+      if (i < KEEP || this.want[i]) this.kept[i] = s.slice(mode === 1 ? 16 : 24, (mode === 1 ? 16 : 24) + 2048);
+    }
+    if (i === 16) this.pvd();
+    this.i++;
+  };
+  Scanner.prototype.pvd = function(){
+    var d = this.kept[16]; if (!d || ascii(d, 1, 5) !== 'CD001') return;
+    this.volume = {system: ascii(d, 0+8, 32).trim(), name: ascii(d, 40, 32).trim(), sectors: u32(d, 80), root: u32(d, 158), rootSize: u32(d, 166)};
+    for (var k = 0; k < Math.ceil(this.volume.rootSize / 2048); k++) this.want[this.volume.root + k] = true;
+  };
+  Scanner.prototype.find = function(name){
+    var v = this.volume; if (!v) return null;
+    for (var k = 0; k < Math.ceil(v.rootSize / 2048); k++) {
+      var d = this.kept[v.root + k]; if (!d) return undefined;
+      for (var p = 0; p < 2048 && d[p]; p += d[p]) {
+        if (ascii(d, p + 33, d[p+32]).toUpperCase().replace(/;\d+$/, '') === name) return {lba: u32(d, p+2), size: u32(d, p+10)};
+      }
+    }
+    return null;
+  };
+
+  function mb(n){ return (n / 1048576).toFixed(0) + ' MB'; }
+
+  // 結果: {level:'ok'|'warn'|'bad', title, lines:[], next}
+  async function check(file, onProgress){
+    var notes = [], warns = [], bads = [], folder = '';
+    var head = await bytes(file.slice(0, 8)), entries;
+    if (ascii(head, 0, 2) === 'PK') entries = await openZip(file);
+    else if (head[0] === 0x37 && head[1] === 0x7a) return res('warn', '7zは診断できません', ['zipにすると診断できます。'], '');
+    else if (ascii(head, 0, 8) === 'MComprHD' || ascii(head, 1, 3) === 'PBP') return res('warn', 'この形式は診断に対応していません', ['.chd と .pbp は中身を調べられません。そのまま起動は試せます。'], '');
+    else entries = [{name:file.name, size:file.size, stream:async function(){ return chunks(file); }}];
+
+    if (entries.length === 1 && ext(entries[0].name) === 'cue')
+      return res('bad', '.cue だけでは動きません', ['ゲーム本体の .bin か .img が入っていません。'], '.cue と .bin(.img)を1つのzipにまとめて選んでください。');
+    var cueE = entries.filter(function(e){ return ext(e.name) === 'cue'; })[0], cue = null;
+    var isZip = entries[0].name !== file.name || entries.length > 1;
+    var img, dataTrack = null, limit, pregap = false, audio = 0;
+    if (cueE) {
+      cue = parseCue(text(await readAll(cueE)));
+      if (cueE.name.indexOf('/') >= 0) folder = cueE.name.replace(/[^\/]*$/, '');
+      if (!cue.length) bads.push('.cue の中身が読み取れません。');
+      cue.forEach(function(f, n){
+        var e = entries.filter(function(x){ return x.name === folder + f.name; })[0];
+        if (!e) {
+          bads.push('.cue に書かれた「' + base(f.name) + '」がzipの中にありません。名前が1文字でも違うと動きません。');
+          if (n === 0) e = entries.filter(function(x){ return ['bin','img'].indexOf(ext(x.name)) >= 0; })[0];
+        }
+        if (/[^\x20-\x7e]/.test(f.name)) warns.push('ファイル名に日本語が入っています。起動しないときは、英数字だけの名前にしてください(.cueの中の名前も)。');
+        if (n === 0) img = e;
+        f.tracks.forEach(function(t){ if (t.type === 'AUDIO') audio++; });
+        if (e && e.size % RAW && /2352|AUDIO/.test((f.tracks[0]||{}).type || '')) warns.push('「' + base(e.name) + '」のサイズが半端です。途中で切れている可能性があります。');
+      });
+      dataTrack = cue[0] && cue[0].tracks[0];
+    } else {
+      img = entries.filter(function(e){ return ['bin','img','iso'].indexOf(ext(e.name)) >= 0; }).sort(function(a, b){ return b.size - a.size; })[0];
+      if (img && isZip) warns.push('.cue が入っていません。BGMや音声が鳴らないことがあります。');
+    }
+    if (!img) { return res('bad', 'ゲーム本体が見つかりません', bads.concat(['.bin / .img / .iso が見つかりませんでした。']), ''); }
+    if (img.size < 1048576) bads.push('ゲーム本体が ' + (img.size/1024).toFixed(0) + ' KB しかありません。吸い出しに失敗しています。');
+
+    var total = Math.floor(img.size / RAW); limit = total;
+    if (cue && cue[0] && cue[0].tracks[1]) {
+      var ix = cue[0].tracks[1].index; pregap = cue[0].tracks[1].type === 'AUDIO';
+      if (ix[1] != null) limit = Math.min(total, ix[1]);
+      if (ix[1] > total) bads.push('.cue に書かれた長さより、ゲーム本体が短くなっています。途中で切れています。');
+    }
+    var st = await img.stream(), sc = new Scanner(limit, pregap), done = 0, x, first = true, last = 0;
+    while ((x = await st.next())) {
+      if (first && x.length < 12) { var y = await st.next(); if (y) { var j = new Uint8Array(x.length + y.length); j.set(x); j.set(y, x.length); x = j; } }
+      if (first && !hasSync(x, 0)) {
+        st.stop();
+        if (img.size % 2048 === 0 && ext(img.name) === 'iso') return res('warn', '.iso 形式です', ['音声トラックや動画のデータが欠けていることがあります。'], '起動しないときは、吸い出しアプリで取り直してください。');
+        return res('bad', 'PS1のゲームデータとして読めません', bads.concat(['先頭にあるはずの目印がありません。']), 'ディスクから吸い出し直してください。');
+      }
+      first = false; sc.push(x); done += x.length;
+      if (onProgress && Date.now() - last > 120) { last = Date.now(); onProgress(Math.min(1, done / (limit * RAW))); await new Promise(function(r){ setTimeout(r); }); }
+      if (sc.i >= limit) { if (done < img.size) st.stop(); break; }
+    }
+    if (sc.i < limit) bads.push('ゲーム本体が途中で終わっています。');
+
+    // cueがないときは、末尾に続く「目印のない部分」を音声トラックとみなす
+    if (!cue && sc.snap && sc.lastSync < sc.i - 1) {
+      sc.nosync = sc.snap[0]; sc.zero = sc.snap[1]; sc.firstBad = sc.snap[2];
+      if (!isZip) warns.push('後ろに音声トラックがあるようです。.cue と一緒にzipにしないと、BGMや音声が鳴らないことがあります。');
+    }
+
+    // 中身
+    var v = sc.volume, id = '';
+    if (!v) bads.push('ディスクの目次が読めません。');
+    else {
+      if (v.system.indexOf('PLAYSTATION') < 0) warns.push('PS1のディスクではない可能性があります。');
+      if (v.sectors > total + 150) bads.push('本来 ' + mb(v.sectors * RAW) + ' あるはずのデータが ' + mb(total * RAW) + ' しかありません。途中で切れています。');
+      var cnf = sc.find('SYSTEM.CNF'), exe = 'PSX.EXE';
+      if (cnf && sc.kept[cnf.lba]) {
+        var m = /BOOT\s*=\s*cdrom:\\*([^;\s]+)/i.exec(ascii(sc.kept[cnf.lba], 0, Math.min(2048, cnf.size)));
+        if (m) exe = m[1].toUpperCase();
+        else warns.push('起動設定(SYSTEM.CNF)が読み取れません。');
+      }
+      id = exe;
+      if (cnf !== undefined && exe.indexOf('\\') < 0) {
+        var ex = sc.find(exe);
+        if (ex === null) bads.push('起動プログラム(' + exe + ')が見つかりません。');
+        else if (ex && ex.lba + Math.ceil(ex.size / 2048) > sc.i) bads.push('起動プログラム(' + exe + ')が途中で切れています。');
+        else if (ex && sc.kept[ex.lba] && ascii(sc.kept[ex.lba], 0, 8) !== 'PS-X EXE') bads.push('起動プログラム(' + exe + ')が壊れています。');
+      }
+    }
+    var broken = sc.bad + sc.nosync + sc.zero;
+    if (broken) bads.push('壊れている箇所が ' + broken + ' か所あります(最初は全体の ' + (sc.firstBad / limit * 100).toFixed(1) + '% の位置)。');
+    if (sc.shift) bads.push('データの位置がずれている箇所が ' + sc.shift + ' か所あります。');
+    if (dataTrack && !/2352/.test(dataTrack.type)) bads.push('.cue の形式(' + dataTrack.type + ')と中身が合っていません。');
+    if (dataTrack && sc.mode === 2 && /^MODE1/.test(dataTrack.type)) warns.push('.cue では MODE1 ですが、中身は MODE2 です。');
+
+    notes.push('ゲーム本体: ' + mb(img.size) + ' / 検査したデータ: ' + sc.i + ' セクタ' + (id ? ' / ' + id : ''));
+    if (audio) notes.push('音声トラック: ' + audio + '(音声は壊れているか判定できません)');
+    if (bads.length) return res('bad', 'データに問題があります', bads.concat(warns, notes), 'このデータでは、BIOSを変えても動かない可能性が高いです。ディスクの汚れを拭いて、吸い出し直してください。');
+    if (warns.length) return res('warn', 'データは読めますが、気になる点があります', warns.concat(notes), 'まずそのまま起動を試してください。');
+    return res('ok', 'データは正常です', notes, '吸い出しは成功しています。起動しないときは、データ以外(BIOSや相性)が原因です。');
+
+    function res(level, title, lines, next){ return {level:level, title:title, lines:lines, next:next, folder:folder, id:id || ''}; }
+  }
+  g.DiscCheck = {check:check, edc:edc};
+})(typeof window !== 'undefined' ? window : globalThis);
