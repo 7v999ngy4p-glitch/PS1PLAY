@@ -42,6 +42,11 @@
   .row > * { flex:1; }
   .msg { font-size:12px; line-height:1.6; color:var(--sub); margin:10px 0 0; min-height:1.2em; white-space:pre-line; }
   .msg.err { color:#e07070; } .msg.good { color:var(--ok); }
+  .lib { display:flex; gap:8px; margin-top:8px; }
+  .lib .play { flex:1; min-width:0; text-align:left; }
+  .lib .play b, .lib .play span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .lib .play span { font-size:12px; color:var(--sub); font-weight:400; margin-top:2px; }
+  .lib .del { width:auto; flex:none; padding-left:16px; padding-right:16px; }
   .chk { margin-top:12px; border:1px solid var(--line); border-radius:10px; padding:12px; font-size:13px; line-height:1.7; }
   .chk b { display:block; font-size:14px; }
   .chk.ok { border-color:var(--ok); } .chk.ok b { color:var(--ok); }
@@ -70,6 +75,13 @@
   <p class="lead">初代プレイステーションのゲームを、ブラウザの中で動かすアプリ。<br>
     ゲームもBIOSも付属しません。ご自身が持っているディスクから吸い出したファイルを選んでください。</p>
 
+  <div class="card" id="libCard" style="display:none">
+    <h2>保存したゲーム</h2>
+    <p class="note">タップするとすぐ始まります。元のzipやSDカードは要りません。</p>
+    <div id="libList"></div>
+    <p class="msg" id="libMsg" role="status"></p>
+  </div>
+
   <div class="card">
     <h2>① BIOS <span class="tag" id="biosTag">未設定</span></h2>
     <p class="note">何もしなくて大丈夫です。同梱のOpenBIOS(オープンソース)を自動で使います。<br>
@@ -90,6 +102,8 @@
     <p class="filename" id="gameName"></p>
     <label class="btn" for="gameFile">ゲームファイルを選ぶ</label>
     <input type="file" id="gameFile">
+    <button id="libSave" style="display:none;margin-top:8px">アプリに保存する(次から選ばなくてよくなる)</button>
+    <p class="msg" id="libSaveMsg" role="status"></p>
     <button id="chk" style="display:none;margin-top:8px">データを診断する</button>
     <div id="chkOut" class="chk" style="display:none" aria-live="polite"></div>
   </div>
@@ -219,10 +233,111 @@
   });
   $('gameFile').addEventListener('change', function(e){
     var f = e.target.files[0]; if (!f) return;
-    game = f; lastCheck = null; refresh();
+    game = f; lastCheck = null; refresh(); libOffer();
     chkRun++; $('chk').style.display = 'block'; $('chk').disabled = false;
     $('chk').textContent = 'データを診断する'; $('chkOut').style.display = 'none';
   });
+
+  // ---------- 保存したゲーム ----------
+  // 一覧(info)と本体(data)を分けて、一覧を出すだけのときに大きなデータを読まないようにする。
+  var libBusy = false;
+  function libDB(){
+    return new Promise(function(res, rej){
+      var r = indexedDB.open('ps1player-games', 1);
+      r.onupgradeneeded = function(){ r.result.createObjectStore('info', {keyPath:'id'}); r.result.createObjectStore('data'); };
+      r.onsuccess = function(){ res(r.result); }; r.onerror = function(){ rej(r.error); };
+    });
+  }
+  // fnの中で投げた要求の結果を、書き込みが完全に終わってから返す
+  async function libTx(stores, mode, fn){
+    var db = await libDB();
+    try {
+      return await new Promise(function(res, rej){
+        var tx = db.transaction(stores, mode), q = fn(tx);
+        tx.oncomplete = function(){ res(q && q.result); };
+        tx.onabort = tx.onerror = function(){ rej(tx.error || new Error('保存領域のエラー')); };
+      });
+    } finally { db.close(); }
+  }
+  function gameId(f){ return f.name + '|' + f.size; }
+  function mbText(n){ return (n / 1048576).toFixed(0) + ' MB'; }
+  function libErr(e){ return e && e.name === 'QuotaExceededError' ? 'iPad・iPhoneの空き容量が足りません。' : (e && e.message || String(e)); }
+  async function libAll(){ return (await libTx(['info'], 'readonly', function(t){ return t.objectStore('info').getAll(); })) || []; }
+
+  async function libShow(){
+    var a; try { a = await libAll(); } catch(e) { a = []; }
+    a.sort(function(x, y){ return (y.last || y.added) - (x.last || x.added); });
+    $('libCard').style.display = a.length ? 'block' : 'none';
+    $('libList').textContent = '';
+    a.forEach(function(g){
+      var row = document.createElement('div'); row.className = 'lib';
+      var play = document.createElement('button'); play.className = 'play';
+      var b = document.createElement('b'), n = document.createElement('span');
+      b.textContent = '▶ ' + g.name.replace(/\.[^.]+$/, ''); n.textContent = mbText(g.size);
+      play.appendChild(b); play.appendChild(n); play.onclick = function(){ libPlay(g); };
+      var del = document.createElement('button'); del.className = 'del'; del.textContent = '削除';
+      del.setAttribute('aria-label', g.name + ' を削除'); del.onclick = function(){ libDelete(g); };
+      row.appendChild(play); row.appendChild(del); $('libList').appendChild(row);
+    });
+  }
+  async function libOffer(){
+    var f = game; $('libSaveMsg').textContent = ''; $('libSave').style.display = 'none';
+    var has = false; try { has = (await libAll()).some(function(g){ return g.id === gameId(f); }); } catch(e) {}
+    if (f !== game || libBusy) return;
+    if (has) $('libSaveMsg').textContent = 'このゲームは保存済みです。';
+    else { $('libSave').style.display = 'block'; $('libSave').disabled = false; }
+  }
+  $('libSave').addEventListener('click', async function(){
+    var f = game; if (!f || libBusy) return;
+    var label = $('libSave').textContent, m = $('libSaveMsg');
+    libBusy = true; $('libSave').disabled = true; $('start').disabled = true; $('libSave').textContent = '保存中…'; m.textContent = '終わるまで、この画面を開いたままにしてください。';
+    try {
+      if (navigator.storage && navigator.storage.persist) await navigator.storage.persist().catch(function(){});
+      if (navigator.storage && navigator.storage.estimate) {
+        var q = await navigator.storage.estimate().catch(function(){ return {}; });
+        if (q.quota && q.quota - q.usage < f.size * 1.05) { var full = new Error(''); full.name = 'QuotaExceededError'; throw full; }
+      }
+      var id = gameId(f);
+      await libTx(['info', 'data'], 'readwrite', function(t){
+        t.objectStore('data').put(f, id);
+        t.objectStore('info').put({id:id, name:f.name, size:f.size, added:Date.now()});
+      });
+      // 本当に読み出せるか、先頭と末尾を元のファイルと比べる
+      var back = await libTx(['data'], 'readonly', function(t){ return t.objectStore('data').get(id); }), ok = back && back.size === f.size;
+      for (var i = 0; ok && i < 2; i++) {
+        var o = i ? Math.max(0, f.size - 65536) : 0;
+        var x = new Uint8Array(await f.slice(o, o + 65536).arrayBuffer()), y = new Uint8Array(await back.slice(o, o + 65536).arrayBuffer());
+        ok = x.length === y.length && x.every(function(v, k){ return v === y[k]; });
+      }
+      if (!ok) { await libRemove(id); throw new Error('保存したデータを確認できませんでした。もう一度試してください。'); }
+      m.textContent = '保存しました。次からは上の「保存したゲーム」から始められます。';
+      $('libSave').style.display = 'none';
+      await libShow();
+    } catch(e) { m.textContent = '保存できませんでした。' + libErr(e); }
+    libBusy = false; $('libSave').textContent = label; $('libSave').disabled = false; refresh();
+    if (game !== f) libOffer();
+  });
+  function libRemove(id){ return libTx(['info', 'data'], 'readwrite', function(t){ t.objectStore('data').delete(id); t.objectStore('info').delete(id); }); }
+  async function libDelete(g){
+    if (libBusy || !confirm('「' + g.name + '」をアプリから削除しますか?\n(セーブは消えません)')) return;
+    try { await libRemove(g.id); $('libMsg').textContent = ''; } catch(e) { $('libMsg').textContent = '削除できませんでした。' + libErr(e); }
+    await libShow(); if (game) libOffer();
+  }
+  async function libPlay(g){
+    if (libBusy) return;
+    libBusy = true; unlockAudio();   // タップした瞬間に音の許可を取る
+    $('libMsg').textContent = '読み込み中…';
+    try {
+      var b = await libTx(['data'], 'readonly', function(t){ return t.objectStore('data').get(g.id); });
+      if (!b) throw new Error('データが見つかりません。削除して、もう一度保存してください。');
+      await b.slice(0, 16).arrayBuffer();   // 中身が読めることを確かめる
+      game = new File([b], g.name); lastCheck = null; refresh();
+      g.last = Date.now(); libTx(['info'], 'readwrite', function(t){ t.objectStore('info').put(g); }).catch(function(){});
+      $('start').click();
+    } catch(e) { $('libMsg').textContent = '開けませんでした。' + libErr(e); }
+    libBusy = false;
+  }
+  libShow();
 
   // ---------- データの診断 ----------
   var chkRun = 0;
@@ -262,7 +377,7 @@
     var a = frames(); await new Promise(function(r){ setTimeout(r, 1000); }); var b = frames();
     var key = log.filter(function(l){ return /bios|psx|exe |cd-?rom|cdr|track|disc|region|label|ERROR|abort|memory|fail|unhandled|hle/i.test(l.t) && !/invalid core option|emulator\.min|psxMap|playlist|shader/i.test(l.t); });
     var f = function(l){ return l.t + (l.n > 1 ? '  (x' + l.n + ')' : ''); };
-    return ['PS1プレイヤー v7 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
+    return ['PS1プレイヤー v8 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
       '診断: ' + (lastCheck ? lastCheck.title + ' / ' + lastCheck.lines.join(' / ') : 'していない'),
       '動作: ' + (b < 0 ? 'エミュレーターが応答していません' : '1秒に ' + (b - a) + ' コマ(合計 ' + b + ')'),
       '音: ' + (audio ? audio.state : 'なし'),
