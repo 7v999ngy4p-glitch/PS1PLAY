@@ -1,4 +1,4 @@
-const APP = 'ps1player-app-v10';
+const APP = 'ps1player-app-v11';
 const CDN = 'ps1player-cdn-v1';
 const SHELL = ['./', 'index.html', 'disccheck.js', 'openbios.bin', 'selftest.zip', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
@@ -9,7 +9,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== APP && k !== CDN).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('ps1player-app-') && k !== APP).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

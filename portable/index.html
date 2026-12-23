@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>PS1ポータブル</title>
+<meta name="theme-color" content="#12171d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PS1ポータブル">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main id="home">
+  <header class="top">
+    <h1>PS1ポータブル</h1>
+    <div class="acts">
+      <button id="btnSize" class="icon" aria-label="ジャケットの大きさを変える"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg></button>
+      <button id="btnSettings" class="icon" aria-label="設定"><svg viewBox="0 0 24 24"><path d="M3 6h11v2H3zM18 6h3v2h-3zM14 4h4v6h-4zM3 16h3v2H3zM10 16h11v2H10zM6 14h4v6H6z"/></svg></button>
+      <button id="btnAdd" class="pri">ゲームを追加</button>
+      <input type="file" id="addFile" multiple hidden>
+    </div>
+  </header>
+  <nav class="tabs" role="tablist"><button role="tab" data-sort="last" aria-selected="true">最近遊んだ順</button><button role="tab" data-sort="name" aria-selected="false">名前順</button></nav>
+  <p id="homeMsg" role="status"></p>
+  <section id="grid" aria-label="ゲーム"></section>
+  <section id="empty" hidden>
+    <h2>まだゲームがありません</h2>
+    <p>自分のディスクから吸い出したzip(cue+bin)を追加すると、ここに並びます。</p>
+    <p class="dim">吸い出しには <a href="../ps1dump.zip">PS1吸い出し(Windows用)</a> が使えます。</p>
+  </section>
+</main>
+
+<section id="play" hidden>
+  <div id="stage"><div id="game"></div></div>
+  <div id="loading"><div class="disc"></div><p id="loadText">読み込み中…</p></div>
+  <div id="pad" aria-hidden="true"></div>
+  <button id="wake" hidden>🔇 タップして音を出す</button>
+</section>
+
+<section id="editor" hidden>
+  <div class="edbar">
+    <span id="edName">ボタンをドラッグで移動、タップで選択</span>
+    <label id="edSizeWrap">大きさ <input type="range" id="edSize" min="50" max="200" step="5"></label>
+    <button id="edHide">隠す</button>
+    <button id="edReset">最初の配置に戻す</button>
+    <button id="edDone" class="pri">完了</button>
+  </div>
+</section>
+
+<section id="menu" class="full" hidden role="dialog" aria-modal="true" aria-label="ゲームメニュー">
+  <div class="menuGrid">
+    <div class="states"><h2>セーブ</h2><div id="slots"></div></div>
+    <div class="cmds">
+      <button id="mResume" class="pri">ゲームに戻る</button>
+      <button id="mFast">早送り: 切</button>
+      <button id="mSettings">設定</button>
+      <button id="mLayout">ボタンの配置を変える</button>
+      <button id="mReset">ゲームをリセット</button>
+      <button id="mLog">記録を見る</button>
+      <button id="mExit" class="warn">保存して終了</button>
+    </div>
+  </div>
+</section>
+
+<section id="settings" class="full" hidden role="dialog" aria-modal="true" aria-label="設定">
+  <div class="setTop"><h2 id="setTitle">設定</h2><button id="setClose">閉じる</button></div>
+  <label id="scopeRow" class="row" hidden><span>このゲームだけの設定にする<small>切ると、全ゲーム共通の設定に戻ります</small></span><input type="checkbox" id="scope" class="sw"></label>
+  <div class="setBody"><nav id="setTabs" role="tablist"></nav><div id="setPane"></div></div>
+</section>
+
+<div id="sheet" hidden role="dialog" aria-modal="true"><div class="card"></div></div>
+<section id="logbox" class="full" hidden><div class="setTop"><h2>記録</h2><span><button id="logCopy">コピー</button> <button id="logClose">閉じる</button></span></div><pre id="logText"></pre></section>
+<div id="toast" role="status"></div>
+<input type="file" id="coverFile" accept="image/*" hidden>
+<input type="file" id="biosFile" hidden>
+<input type="file" id="bkFile" accept=".json,application/json" hidden>
+<script src="../disccheck.js"></script>
+<script src="shared.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

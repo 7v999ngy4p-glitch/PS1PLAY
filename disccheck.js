@@ -233,5 +233,10 @@
 
     function res(level, title, lines, next){ return {level:level, title:title, lines:lines, next:next, folder:folder, id:id || ''}; }
   }
-  g.DiscCheck = {check:check, edc:edc};
+  // zipの中のファイル名一覧(zip以外は null)
+  async function names(file){
+    var h = await bytes(file.slice(0, 2)); if (ascii(h, 0, 2) !== 'PK') return null;
+    return (await openZip(file)).map(function(e){ return e.name; });
+  }
+  g.DiscCheck = {check:check, names:names, edc:edc};
 })(typeof window !== 'undefined' ? window : globalThis);
