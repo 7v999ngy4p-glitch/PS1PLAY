@@ -54,7 +54,7 @@
   .chk.bad { border-color:#e07070; } .chk.bad b { color:#e07070; }
   .chk ul { margin:6px 0; padding-left:18px; color:var(--sub); font-size:12px; word-break:break-all; }
   #logbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:150px; z-index:1000; width:auto; padding:8px 12px; font-size:12px; opacity:.75; }
-  #wake { white-space:nowrap; position:fixed; left:50%; top:45%; transform:translate(-50%,-50%); z-index:1500; width:auto; padding:22px 36px; font-size:20px; background:var(--accent); color:#fff; border:0; }
+  #wake { white-space:nowrap; position:fixed; left:50%; top:calc(env(safe-area-inset-top) + 56px); transform:translateX(-50%); z-index:1500; width:auto; padding:10px 18px; font-size:14px; background:var(--accent); color:#fff; border:0; }
   #logbox { display:none; position:fixed; inset:0; z-index:2000; background:#000e; padding:calc(env(safe-area-inset-top) + 12px) 12px 12px; overflow:auto; }
   #logbox pre { white-space:pre-wrap; word-break:break-all; font:11px/1.5 ui-monospace,Menlo,monospace; color:#ddd; user-select:text; -webkit-user-select:text; }
   #padbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:88px; z-index:20;
@@ -167,7 +167,7 @@
 <button id="back" style="display:none">← 戻る</button>
 <button id="padbtn" style="display:none">🎮</button>
 <button id="logbtn" style="display:none">記録</button>
-<button id="wake" style="display:none">タップして再開</button>
+<button id="wake" style="display:none">🔇 タップして音を出す</button>
 <div id="logbox"><div class="row"><button id="logCopy">コピー</button><button id="logClose">閉じる</button></div><pre id="logText"></pre></div>
 
 <script src="disccheck.js"></script>
@@ -377,10 +377,10 @@
     var a = frames(); await new Promise(function(r){ setTimeout(r, 1000); }); var b = frames();
     var key = log.filter(function(l){ return /bios|psx|exe |cd-?rom|cdr|track|disc|region|label|ERROR|abort|memory|fail|unhandled|hle/i.test(l.t) && !/invalid core option|emulator\.min|psxMap|playlist|shader/i.test(l.t); });
     var f = function(l){ return l.t + (l.n > 1 ? '  (x' + l.n + ')' : ''); };
-    return ['PS1プレイヤー v8 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
+    return ['PS1プレイヤー v9 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
       '診断: ' + (lastCheck ? lastCheck.title + ' / ' + lastCheck.lines.join(' / ') : 'していない'),
       '動作: ' + (b < 0 ? 'エミュレーターが応答していません' : '1秒に ' + (b - a) + ' コマ(合計 ' + b + ')'),
-      '音: ' + (audio ? audio.state : 'なし'),
+      '音: ' + (audio ? audio.state + (audioDead() ? '(止まっている)' : '') : 'なし'),
       '端末: ' + navigator.userAgent, '', '--- 要点 ---'].concat(key.slice(0, 40).map(f), ['', '--- 最後の部分 ---'], log.slice(-25).map(f)).join('\n');
   }
   $('logbtn').addEventListener('click', async function(){ $('logbox').style.display = 'block'; $('logText').textContent = '調べています…'; $('logText').textContent = await logReport(); });
@@ -402,29 +402,62 @@
   // 映像ごと止まる(数コマで固まって真っ黒になる)。大きいゲームは展開に時間がかかるので、
   // 「スタート」を押した瞬間に音の出口を作っておき、エミュレーターにはそれを使わせる。
   var NativeAC = window.AudioContext || window.webkitAudioContext, audio = null;
+  // エミュレーターは音の時計(currentTime)が進むのを待って映像を進める。iPadでは許可が取れないときだけでなく、
+  // state が running のまま時計だけ止まることがある。止まっている間は実時間で時計を進めて見せ、
+  // 音の状態に関係なくゲームが動くようにする。
+  function steadyClock(ctx){
+    var pr = Object.getPrototypeOf(ctx), d; while (pr && !(d = Object.getOwnPropertyDescriptor(pr, 'currentTime'))) pr = Object.getPrototypeOf(pr);
+    if (!d || !d.get) return ctx;
+    var now = function(){ return performance.now() / 1000; }, off = 0, real = d.get.call(ctx), tick = now(), stuck = false;
+    function clock(){
+      var t = d.get.call(ctx), w = now();
+      if (t > real) { real = t; tick = w; stuck = false; }
+      else if (stuck || w - tick > 0.3) { if (stuck) off += w - tick; stuck = true; tick = w; }
+      return t + off;
+    }
+    var make = ctx.createBufferSource;
+    try {
+      Object.defineProperty(ctx, 'currentTime', {configurable:true, get:clock});
+      ctx.createBufferSource = function(){
+        var n = make.call(ctx), start = n.start, stop = n.stop, on = false;
+        // 止まっている間の音は捨てる(復帰したときに溜まった音が一斉に鳴らないように)
+        n.start = function(t, o, len){ clock(); if (stuck) return; on = true; var a = [Math.max(0, (t || 0) - off)]; if (o !== undefined) a.push(o); if (len !== undefined) a.push(len); return start.apply(n, a); };
+        n.stop = function(t){ if (on) return t ? stop.call(n, Math.max(0, t - off)) : stop.call(n); };
+        return n;
+      };
+      ctx.isStuck = function(){ clock(); return stuck; };
+    } catch(e) { addLog('ERROR clock ' + e.message); }
+    return ctx;
+  }
+  function audioDead(){ return !!audio && (audio.state !== 'running' || !!(audio.isStuck && audio.isStuck())); }
+  var lastKick = 0;
   function unlockAudio(){
     if (!NativeAC) return;
     try {
       if (!audio || audio.state === 'closed') {
         audio = new NativeAC();
-        var n = audio.createBufferSource(); n.buffer = audio.createBuffer(1, 1, audio.sampleRate); n.connect(audio.destination); n.start();
+        // 読み込み中に音の出口が休止しないよう、無音を流し続ける
+        var n = audio.createBufferSource(); n.buffer = audio.createBuffer(1, audio.sampleRate, audio.sampleRate); n.loop = true; n.connect(audio.destination); n.start();
+        steadyClock(audio);
         var Shared = function(o){
           if (audio && audio.state !== 'closed' && !(o && o.sampleRate && o.sampleRate !== audio.sampleRate)) return audio;
-          return (audio = new NativeAC(o));
+          return (audio = steadyClock(new NativeAC(o)));
         };
         Shared.prototype = NativeAC.prototype;
         window.AudioContext = window.webkitAudioContext = Shared;
       }
       if (audio.state !== 'running') audio.resume().catch(function(){});
+      else if (started && audioDead() && Date.now() - lastKick > 2000) {   // 動いているふりをしているとき
+        lastKick = Date.now(); var x = audio; x.suspend().catch(function(){}); x.resume().catch(function(){});
+      }
     } catch(e) { addLog('ERROR audio ' + e.message); }
   }
   ['click','touchend','pointerup','keydown'].forEach(function(ev){
-    window.addEventListener(ev, function(){ if (audio && audio.state !== 'running') unlockAudio(); }, true);
+    window.addEventListener(ev, function(){ if (audioDead()) unlockAudio(); }, true);
   });
   setInterval(function(){
-    $('wake').style.display = (started && audio && audio.state !== 'running' && !document.hidden) ? 'block' : 'none';
+    $('wake').style.display = (started && audioDead() && !document.hidden) ? 'block' : 'none';
   }, 500);
-  $('wake').addEventListener('click', unlockAudio);
 
   // ---------- 起動 ----------
   var CDN = 'https://cdn.emulatorjs.org/stable/data/';
@@ -454,16 +487,24 @@
     window.EJS_language = 'ja-JP';
     window.EJS_color = '#4a90d9';
     window.EJS_threads = false;
+    window.EJS_Buttons = { exitEmulation: false };   // 終了は「戻る」だけにする
+    window.EJS_defaultOptions = { 'save-state-location': 'browser' };   // ステートセーブはアプリ内に残す
     var biosBytes = useBios ? new Uint8Array(await useBios.arrayBuffer()) : null;
     window.EJS_ready = function(){
       $('loading').style.display = 'none';
       // コアはゲームと同じ場所のBIOSを探すので、zip内のフォルダにゲームがあるときはそこにも置く
       var E = window.EJS_emulator;
       if (E) E.debug = true;   // コアの記録を出させる
-      if (!E || !biosBytes || typeof E.startGame !== 'function') return;
+      if (!E || typeof E.startGame !== 'function') return;
       var start = E.startGame;
       E.startGame = function(){
+        // エミュレーターの終了処理は保存領域を取り外し、その「空になった状態」を端末に書き込んで
+        // セーブを全部消してしまうことがある。取り外しをさせない。
         try {
+          var F = E.gameManager.FS, un = F.unmount;
+          F.unmount = function(p){ if (p !== '/data/saves') return un.apply(F, arguments); };
+        } catch(e){ addLog('ERROR unmount ' + e.message); }
+        if (biosBytes) try {
           var dir = String(E.fileName).replace(/[^\/]*$/, '');
           if (dir) E.gameManager.FS.writeFile('/' + dir + 'scph5501.bin', biosBytes);
         } catch(e){}
@@ -473,6 +514,10 @@
     window.EJS_onGameStart = function(){
       $('loading').style.display = 'none';
       started = true; padManual = null;
+      // 以前の版で「ダウンロード」が記憶されている場合に、一度だけ切り替える
+      try {
+        if (!localStorage.getItem('stateInApp')) { window.EJS_emulator.changeSettingOption('save-state-location', 'browser'); localStorage.setItem('stateInApp', '1'); }
+      } catch(e){}
       $('padbtn').style.display = 'block';
       setTimeout(applyPad, 300); setTimeout(applyPad, 1500);
     };
@@ -485,9 +530,31 @@
     document.body.appendChild(s);
   });
 
-  $('back').addEventListener('click', function(){
-    if (confirm('ゲームを終了してメニューに戻りますか?\n(セーブしていない進行は失われます)')) location.reload();
+  $('back').addEventListener('click', async function(){
+    if (!confirm('ゲームを終了してメニューに戻りますか?\n(ゲーム内でセーブしていない進行は失われます)')) return;
+    $('back').disabled = true; $('back').textContent = '保存中…';
+    // 書き込みが終わる前に読み直すとセーブが消えるので、必ず待つ(固まっているときのために上限つき)
+    await Promise.race([flushSaves(), new Promise(function(r){ setTimeout(r, 5000); })]);
+    location.reload();
   });
+
+  // ---------- メモリーカードの書き出し ----------
+  // エミュレーター任せだと5分に1回だけなので、こまめに端末へ書き出す。
+  function flushSaves(){
+    return new Promise(function(res){
+      try {
+        var g = started && window.EJS_emulator && window.EJS_emulator.gameManager;
+        if (!g) return res(false);
+        g.saveSaveFiles();
+        g.FS.syncfs(false, function(e){ if (e) addLog('ERROR save ' + (e.message || e)); res(!e); });
+      } catch(e) { addLog('ERROR save ' + e.message); res(false); }
+    });
+  }
+  setInterval(function(){ if (started && !document.hidden) flushSaves(); }, 15000);
+  document.addEventListener('visibilitychange', function(){ if (document.hidden) flushSaves(); });
+  window.addEventListener('pagehide', function(){ flushSaves(); });
+  // エミュレーター側の終了処理(ゲームの再起動や保存領域の取り外し)より先に受けて、書き出しだけ行う
+  window.addEventListener('beforeunload', function(e){ if (started) { flushSaves(); e.stopImmediatePropagation(); } });
 
 
   // ---------- コントローラー ----------
@@ -651,13 +718,19 @@
     }
     return {app:'ps1player', format:1, created:Date.now(), dbs:dbs};
   }
+  // メモリーカードの中で使われているセーブの数(ファイルがあるだけの空のカードは数えない)
+  function cardSaves(u){
+    var n = 0; if (!u || u[0] !== 0x4d || u[1] !== 0x43) return 0;
+    for (var i = 1; i < 16; i++) if (u[i * 128] === 0x51) n++;
+    return n;
+  }
   function countBackup(obj){
     var saves = 0, states = 0;
     (obj.dbs || []).forEach(function(d){
       (d.stores || []).forEach(function(st){
         (st.entries || []).forEach(function(e){
           var k = dec(e.k);
-          if (d.name === '/data/saves') { if (isSaveKey(k) && e.v && e.v.$ === 'obj' && e.v.d && e.v.d.contents) saves++; }
+          if (d.name === '/data/saves') { if (isSaveKey(k) && e.v && e.v.$ === 'obj' && e.v.d && e.v.d.contents) saves += cardSaves(dec(e.v.d.contents)); }
           else if (k !== KEYS_REC) states++;
         });
       });
@@ -709,8 +782,9 @@
     db = await openExisting('/data/saves');
     if (db) {
       if (db.objectStoreNames.contains('FILE_DATA')) {
-        var rows = await readAllKeys(db, 'FILE_DATA');
-        saves = rows.filter(isSaveKey).length;
+        (await readAll(db, 'FILE_DATA')).forEach(function(r){
+          if (isSaveKey(r.k) && r.v && r.v.contents) saves += cardSaves(new Uint8Array(r.v.contents));
+        });
       }
       db.close();
     }
