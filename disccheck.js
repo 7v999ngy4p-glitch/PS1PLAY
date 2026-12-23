@@ -34,13 +34,16 @@
     for (var j = 0; j < count; j++) {
       if (u32(d, p) !== 0x02014b50) throw new Error('zipの目次が壊れています');
       var nl = u16(d, p+28), name = text(d.subarray(p+46, p+46+nl));
-      out.push(zipEntry(file, name, u16(d, p+10), u32(d, p+20), u32(d, p+24), u32(d, p+42), u16(d, p+8)));
+      out.push(zipEntry(file, name, u16(d, p+10), u32(d, p+20), u32(d, p+24), u32(d, p+42), u16(d, p+8), u32(d, p+16)));
       p += 46 + nl + u16(d, p+30) + u16(d, p+32);
     }
     return out.filter(function(x){ return !/\/$/.test(x.name) && !/^__MACOSX\//.test(x.name); });
   }
-  function zipEntry(file, name, method, csize, size, lho, flags){
-    return { name:name, size:size, stream: async function(){
+  function zipEntry(file, name, method, csize, size, lho, flags, crc){
+    return { name:name, size:size, method:method, crc:crc, flags:flags,
+      // 無圧縮で入っているときの、zipの中での位置
+      raw: async function(){ var h = await bytes(file.slice(lho, lho + 30)), s = lho + 30 + u16(h, 26) + u16(h, 28); return file.slice(s, s + size); },
+      stream: async function(){
       if (flags & 1) throw new Error('パスワード付きのzipは読めません');
       var h = await bytes(file.slice(lho, lho + 30));
       if (u32(h, 0) !== 0x04034b50) throw new Error('zipの中身が壊れています');
@@ -233,10 +236,67 @@
 
     function res(level, title, lines, next){ return {level:level, title:title, lines:lines, next:next, folder:folder, id:id || ''}; }
   }
+  // ---------- 展開済み(無圧縮)のzipを作る ----------
+  // 中身を圧縮せずに並べただけのzip。普通のzipとしても読めて、起動のときは展開せずに直接読める。
+  var CT = [0,1,2,3].map(function(){ return new Uint32Array(256); });
+  for (var ci = 0; ci < 256; ci++) { var cv = ci; for (var ck = 0; ck < 8; ck++) cv = (cv >>> 1) ^ ((cv & 1) ? 0xEDB88320 : 0); CT[0][ci] = cv >>> 0; }
+  for (ci = 0; ci < 256; ci++) for (ck = 1; ck < 4; ck++) CT[ck][ci] = (CT[0][CT[ck-1][ci] & 255] ^ (CT[ck-1][ci] >>> 8)) >>> 0;
+  function crc32(c, b){
+    var n = b.length, i = 0, a = CT[0], b1 = CT[1], c1 = CT[2], d1 = CT[3]; c = ~c;
+    for (; i + 4 <= n; i += 4) { c ^= b[i] | b[i+1] << 8 | b[i+2] << 16 | b[i+3] << 24; c = d1[c & 255] ^ c1[(c >>> 8) & 255] ^ b1[(c >>> 16) & 255] ^ a[c >>> 24]; }
+    for (; i < n; i++) c = (c >>> 8) ^ a[(c ^ b[i]) & 255];
+    return ~c >>> 0;
+  }
+  function put(a, o, v, n){ for (var i = 0; i < n; i++) a[o+i] = (v >>> (8 * i)) & 255; }
+  function heads(files){   // 各ファイルの前に置く見出しと、最後に置く目次
+    var hs = [], dir = [], off = 0, dl = 0;
+    files.forEach(function(f){
+      var nm = new TextEncoder().encode(f.name), h = new Uint8Array(30 + nm.length), c = new Uint8Array(46 + nm.length);
+      put(h, 0, 0x04034b50, 4); put(h, 4, 20, 2); put(h, 6, 0x800, 2); put(h, 12, 0x21, 2); put(h, 14, f.crc, 4); put(h, 18, f.size, 4); put(h, 22, f.size, 4); put(h, 26, nm.length, 2); h.set(nm, 30);
+      put(c, 0, 0x02014b50, 4); put(c, 4, 20, 2); put(c, 6, 20, 2); put(c, 8, 0x800, 2); put(c, 14, 0x21, 2); put(c, 16, f.crc, 4); put(c, 20, f.size, 4); put(c, 24, f.size, 4); put(c, 28, nm.length, 2); put(c, 42, off, 4); c.set(nm, 46);
+      hs.push(h); dir.push(c); off += h.length + f.size; dl += c.length;
+    });
+    var e = new Uint8Array(22); put(e, 0, 0x06054b50, 4); put(e, 8, files.length, 2); put(e, 10, files.length, 2); put(e, 12, dl, 4); put(e, 16, off, 4);
+    return {hs:hs, tail:dir.concat([e])};
+  }
+  function storedZip(files){ var h = heads(files), out = []; files.forEach(function(f, i){ out.push(h.hs[i]); out = out.concat(f.parts); }); return new Blob(out.concat(h.tail)); }
+  // 圧縮されたzipを無圧縮のzipに変え、小分けにして sink(Blob, 番号) へ渡す。もともと無圧縮か、対象外なら null
+  async function toStored(file, onProgress, sink){
+    if (ascii(await bytes(file.slice(0, 2)), 0, 2) !== 'PK') return null;
+    var en = await openZip(file), total = 0, done = 0, last = 0;
+    if (!en.some(function(e){ return e.method !== 0; }) || !en.some(function(e){ return ext(e.name) === 'cue'; })) return null;
+    en.forEach(function(e){ total += e.size; }); if (total > 2e9) return null;
+    var h = heads(en), hold = [], held = 0, n = 0, size = 0;
+    async function out(x, end){
+      if (x) { hold.push(x); held += x.length; size += x.length; }
+      if (held >= 16777216 || (end && held)) { var b = new Blob(hold); hold = []; held = 0; await sink(b, n++); }
+    }
+    for (var i = 0; i < en.length; i++) {
+      await out(h.hs[i]);
+      var st = await en[i].stream(), len = 0, crc = 0, x;
+      while ((x = await st.next())) {
+        crc = crc32(crc, x); len += x.length; done += x.length; await out(x);
+        if (onProgress && Date.now() - last > 150) { last = Date.now(); onProgress(done / total); await new Promise(function(r){ setTimeout(r); }); }
+      }
+      if (len !== en[i].size || crc !== en[i].crc) throw new Error('zipの中身が壊れています(' + base(en[i].name) + ')');
+    }
+    for (i = 0; i < h.tail.length; i++) await out(h.tail[i]);
+    await out(null, true);
+    return {size:size, n:n};
+  }
+  // 展開済みのzipから、cueなどの小さいファイルだけのzipと、直接読める大きいファイルを取り出す
+  async function split(file){
+    if (ascii(await bytes(file.slice(0, 2)), 0, 2) !== 'PK') return null;
+    var en = await openZip(file); if (en.some(function(e){ return e.method !== 0 || (e.flags & 1); }) || !en.some(function(e){ return ext(e.name) === 'cue'; })) return null;
+    var small = [], big = [];
+    for (var i = 0; i < en.length; i++) { var b = await en[i].raw(); if (en[i].size > 1048576) big.push({name:en[i].name, blob:b}); else small.push({name:en[i].name, size:en[i].size, crc:en[i].crc, parts:[b]}); }
+    return {small:storedZip(small), big:big};
+  }
+
   // zipの中のファイル名一覧(zip以外は null)
   async function names(file){
     var h = await bytes(file.slice(0, 2)); if (ascii(h, 0, 2) !== 'PK') return null;
     return (await openZip(file)).map(function(e){ return e.name; });
   }
-  g.DiscCheck = {check:check, names:names, edc:edc};
+  g.DiscCheck = {check:check, names:names, toStored:toStored, split:split, edc:edc};
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -1,6 +1,6 @@
-const APP = 'ps1player-app-v11';
+const APP = 'ps1player-app-v12';
 const CDN = 'ps1player-cdn-v1';
-const SHELL = ['./', 'index.html', 'disccheck.js', 'openbios.bin', 'selftest.zip', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const SHELL = ['./', 'index.html', 'disccheck.js', 'gamestore.js', 'openbios.bin', 'selftest.zip', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

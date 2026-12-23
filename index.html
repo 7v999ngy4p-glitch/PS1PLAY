@@ -195,6 +195,7 @@
 <div id="logbox"><div class="row"><button id="logCopy">コピー</button><button id="logClose">閉じる</button></div><pre id="logText"></pre></div>
 
 <script src="disccheck.js"></script>
+<script src="gamestore.js"></script>
 <script>
 (function(){
   // ---------- 端末内保存(BIOSだけ) ----------
@@ -267,7 +268,7 @@
   var libBusy = false;
   function libDB(){
     return new Promise(function(res, rej){
-      var r = indexedDB.open('ps1player-games', 1);
+      var r = indexedDB.open('ps1player-games');
       r.onupgradeneeded = function(){ r.result.createObjectStore('info', {keyPath:'id'}); r.result.createObjectStore('data'); };
       r.onsuccess = function(){ res(r.result); }; r.onerror = function(){ rej(r.error); };
     });
@@ -341,7 +342,7 @@
     libBusy = false; $('libSave').textContent = label; $('libSave').disabled = false; refresh();
     if (game !== f) libOffer();
   });
-  function libRemove(id){ return libTx(['info', 'data'], 'readwrite', function(t){ t.objectStore('data').delete(id); t.objectStore('info').delete(id); }); }
+  function libRemove(id){ return GameStore.remove(id); }
   async function libDelete(g){
     if (libBusy || !confirm('「' + g.name + '」をアプリから削除しますか?\n(セーブは消えません)')) return;
     try { await libRemove(g.id); $('libMsg').textContent = ''; } catch(e) { $('libMsg').textContent = '削除できませんでした。' + libErr(e); }
@@ -352,7 +353,7 @@
     libBusy = true; unlockAudio();   // タップした瞬間に音の許可を取る
     $('libMsg').textContent = '読み込み中…';
     try {
-      var b = await libTx(['data'], 'readonly', function(t){ return t.objectStore('data').get(g.id); });
+      var b = await GameStore.get(g.id);
       if (!b) throw new Error('データが見つかりません。削除して、もう一度保存してください。');
       await b.slice(0, 16).arrayBuffer();   // 中身が読めることを確かめる
       game = new File([b], g.name); lastCheck = null; refresh();
@@ -401,7 +402,7 @@
     var a = frames(); await new Promise(function(r){ setTimeout(r, 1000); }); var b = frames();
     var key = log.filter(function(l){ return /bios|psx|exe |cd-?rom|cdr|track|disc|region|label|ERROR|abort|memory|fail|unhandled|hle/i.test(l.t) && !/invalid core option|emulator\.min|psxMap|playlist|shader/i.test(l.t); });
     var f = function(l){ return l.t + (l.n > 1 ? '  (x' + l.n + ')' : ''); };
-    return ['PS1プレイヤー v10 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
+    return ['PS1プレイヤー v12 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
       '診断: ' + (lastCheck ? lastCheck.title + ' / ' + lastCheck.lines.join(' / ') : 'していない'),
       '動作: ' + (b < 0 ? 'エミュレーターが応答していません' : '1秒に ' + (b - a) + ' コマ(合計 ' + b + ')'),
       '音: ' + (audio ? audio.state + (audioDead() ? '(止まっている)' : '') : 'なし'),

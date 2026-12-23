@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var VER = '1', $ = function(id){ return document.getElementById(id); }, CDN = 'https://cdn.emulatorjs.org/stable/data/';
+var VER = '2', $ = function(id){ return document.getElementById(id); }, CDN = 'https://cdn.emulatorjs.org/stable/data/';
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function btn(text, fn, cls){ var b = el('button', cls, text); b.onclick = fn; return b; }
 function toast(t){ var e = $('toast'); e.textContent = t; e.className = 'on'; clearTimeout(toast.t); toast.t = setTimeout(function(){ e.className = ''; }, 2400); }
@@ -147,6 +147,28 @@ function showLog(){
 $('logClose').onclick = function(){ $('logbox').hidden = true; };
 $('logCopy').onclick = function(){ navigator.clipboard.writeText($('logText').textContent).then(function(){ toast('コピーしました'); }, function(){ toast('文字を長押しして選んでください'); }); };
 
+// ---------- 起動を速くする準備 ----------
+// zipの展開は時間がかかるので、最初に1回だけ済ませて、展開済みのデータに置き換えておく。
+var prep = {}, prepChain = Promise.resolve();   // id -> {p:進み具合, done:Promise}
+function prepare(g){
+  if (prep[g.id]) return prep[g.id].done;
+  var o = prep[g.id] = {p:0};
+  o.done = prepChain = prepChain.then(async function(){
+    var m = await metaGet(g.id); if (m.fast) return true;
+    if (m.fastTry >= 2) return false;   // 途中で落ちたことが続く端末では、無理をしない
+    var q = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : {}; if (q.quota && q.quota - q.usage < g.size * 3) return false;
+    await metaPatch(g.id, {fastTry:(m.fastTry || 0) + 1});
+    if (!await GameStore.unpack(g.id, function(p){ o.p = p; showPrep(g.id); })) return false;
+    await metaPatch(g.id, {fast:1, fastTry:undefined}); return true;
+  }).catch(function(e){ addLog('ERROR prepare ' + errText(e)); return false; }).then(function(ok){ o.end = true; showPrep(g.id); return ok; });
+  return o.done;
+}
+function showPrep(id){
+  var o = prep[id], t = Math.floor(o.p * 100) + '%';
+  document.querySelectorAll('.cd').forEach(function(c){ if (c.dataset.id !== id) return; var b = c.querySelector('.prep'); if (o.end) { if (b) b.remove(); return; } if (!b) c.querySelector('.case').append(b = el('span', 'prep')); b.textContent = '準備中 ' + t; });
+  if (cur && cur.id === id && !started && !o.end) $('loadText').textContent = titleOf(cur, curMeta) + '\n次から速く起動できるように準備中… ' + t;
+}
+
 // ---------- ホーム ----------
 var urls = [], SIZES = ['112px','148px','210px'], sizeI = +(localStorage.getItem('ps1portable-size') || 1), sort = localStorage.getItem('ps1portable-sort') || 'last', busy = false;
 function pic(blob){ var u = URL.createObjectURL(blob instanceof Blob ? blob : new Blob([blob])); urls.push(u); return u; }
@@ -163,13 +185,15 @@ async function drawHome(){
   document.querySelectorAll('.tabs button').forEach(function(b){ b.setAttribute('aria-selected', b.dataset.sort === sort); });
   $('empty').hidden = !!a.length; $('grid').textContent = '';
   a.forEach(function(x){
-    var c = el('div', 'cd'), o = el('button', 'open'), k = el('span', 'case'), t = titleOf(x.g, x.m), art = x.m.cover || x.m.auto;
+    var c = el('div', 'cd'); c.dataset.id = x.g.id; var o = el('button', 'open'), k = el('span', 'case'), t = titleOf(x.g, x.m), art = x.m.cover || x.m.auto;
     if (art) { var i = el('img'); i.src = pic(art); i.alt = ''; k.append(i); } else k.append(el('span', 'blank', t));
     o.append(k, el('span', 't', t)); o.onclick = function(){ tapGame(x.g); };
     var more = btn('⋯', function(){ sheetGame(x.g); }, 'more'); more.setAttribute('aria-label', t + ' のメニュー');
     c.append(o, more); $('grid').append(c);
   });
-  fillAuto(a);
+  Object.keys(prep).forEach(showPrep);
+  await fillAuto(a);
+  a.forEach(function(x){ if (!x.m.fast) prepare(x.g); });
 }
 // 前のアプリで作ったセーブがあれば、その場面を仮のジャケットにする
 async function fillAuto(a){
@@ -185,7 +209,7 @@ async function fillAuto(a){
 }
 // セーブの名札。エミュレーターはzipの中のcueの名前を使う
 async function findGid(g){
-  var f = await tx('games', 'data', 'readonly', function(t){ return t.objectStore('data').get(g.id); }), n = f && await DiscCheck.names(f);
+  var f = await GameStore.get(g.id), n = f && await DiscCheck.names(f);
   if (n === null) return /\.7z$/i.test(g.name) ? '' : g.name.replace(/\.[^.]+$/, '');
   var c = (n || []).filter(function(s){ return /\.cue$/i.test(s); })[0]; return c ? c.split('/').pop().replace(/\.[^.]+$/, '') : '';
 }
@@ -214,6 +238,7 @@ $('addFile').onchange = async function(e){
       if (!/\.(zip|7z|chd|pbp|iso|img|bin)$/i.test(f.name)) throw new Error(/\.cue$/i.test(f.name) ? 'cueだけでは動きません。binと一緒にzipにしてください。' : '対応していない種類のファイルです。');
       var q = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : {};
       if (q.quota && q.quota - q.usage < f.size * 1.05) throw new Error('端末の空き容量が足りません。');
+      delete prep[id]; await metaPatch(id, {fast:undefined, fastTry:undefined, scanned:undefined}); await GameStore.clearParts(id);
       await tx('games', ['info','data'], 'readwrite', function(t){ t.objectStore('data').put(f, id); t.objectStore('info').put({id:id, name:f.name, size:f.size, added:Date.now()}); });
       var back = await tx('games', 'data', 'readonly', function(t){ return t.objectStore('data').get(id); });
       var a = new Uint8Array(await f.slice(-65536).arrayBuffer()), b = back && back.size === f.size ? new Uint8Array(await back.slice(-65536).arrayBuffer()) : [];
@@ -224,7 +249,7 @@ $('addFile').onchange = async function(e){
   busy = false; $('btnAdd').disabled = false; $('homeMsg').textContent = bad.length ? '追加できなかったファイルがあります。\n' + bad.join('\n') : '';
   if (done) toast(done + '本追加しました'); drawHome();
 };
-function removeGame(id){ return tx('games', ['info','data'], 'readwrite', function(t){ t.objectStore('data').delete(id); t.objectStore('info').delete(id); }); }
+function removeGame(id){ delete prep[id]; return metaPatch(id, {fast:undefined, fastTry:undefined}).then(function(){ return GameStore.remove(id); }); }
 
 // ---------- ゲームごとのシート ----------
 function closeSheet(){ $('sheet').hidden = true; }
@@ -255,7 +280,7 @@ async function sheetGame(g){
 async function diagnose(g){
   var p = el('p', '', '診断中…'), run = diagnose.n = (diagnose.n || 0) + 1; sheet([el('h2', '', 'データの診断'), p, btn('閉じる', closeSheet)]);
   var r; try {
-    var f = await tx('games', 'data', 'readonly', function(t){ return t.objectStore('data').get(g.id); });
+    var f = await GameStore.get(g.id);
     r = await DiscCheck.check(new File([f], g.name), function(x){ p.textContent = '診断中… ' + Math.floor(x * 100) + '%'; });
   } catch(e) { r = {level:'bad', title:'診断できませんでした', lines:[errText(e)], next:''}; }
   if (run !== diagnose.n || $('sheet').hidden) return;
@@ -271,7 +296,8 @@ async function launch(g, m, slot, blob){
   cur = g; curMeta = m; testRun = !!blob; $('home').hidden = true; $('play').hidden = false; $('loadText').textContent = titleOf(g, m) + '\n読み込み中…';
   layoutStage(); drawPad();
   try {
-    var f = blob || await tx('games', 'data', 'readonly', function(t){ return t.objectStore('data').get(g.id); });
+    if (!blob && !m.fast) { await prepare(g); $('loadText').textContent = titleOf(g, m) + '\n読み込み中…'; }
+    var f = blob || await GameStore.get(g.id);
     if (!f) throw new Error('ゲームのデータが見つかりません。もう一度追加してください。');
     await f.slice(0, 16).arrayBuffer();
     var rec = slot ? await stGet(m.gid, slot) : null, own = null, bios;
@@ -280,6 +306,10 @@ async function launch(g, m, slot, blob){
     var bb = new Uint8Array(await bios.arrayBuffer());
     if (!blob) { g.last = Date.now(); tx('games', 'info', 'readwrite', function(t){ t.objectStore('info').put(g); }).catch(function(){}); }
 
+    // 展開済みなら、大きいデータはエミュレーターの展開を通さず、そのまま渡す(待っている間に先に読み始める)
+    var sp = await DiscCheck.split(f).catch(function(){ return null; }), big = null;
+    if (sp) { big = Promise.all(sp.big.map(async function(b){ return {name:b.name, data:await readBig(b.blob)}; })); big.catch(function(){}); f = sp.small; }
+
     var opts = {}; Object.keys(BY).forEach(function(k){ if (k.indexOf(P) === 0) opts[k] = String(get(k)); }); opts['save-save-interval'] = '0'; opts['ff-ratio'] = get('ff');
     window.EJS_player = '#game'; window.EJS_core = 'psx'; window.EJS_pathtodata = CDN; window.EJS_gameUrl = new File([f], g.name); window.EJS_gameName = g.name.replace(/\.[^.]+$/, '');
     window.EJS_startOnLoaded = true; window.EJS_threads = false; window.EJS_disableLocalStorage = true; window.EJS_volume = get('volume') / 100; window.EJS_defaultOptions = opts;
@@ -287,23 +317,32 @@ async function launch(g, m, slot, blob){
     window.EJS_ready = function(){
       var E = window.EJS_emulator; if (!E || typeof E.startGame !== 'function') return; E.debug = true;
       var go = E.startGame;
-      E.startGame = function(){
+      E.startGame = async function(){
         // 終了処理が保存領域を外して、空の状態を端末に書き込むのを防ぐ
         try { var F = E.gameManager.FS, un = F.unmount; F.unmount = function(p){ if (p !== '/data/saves') return un.apply(F, arguments); }; } catch(e) { addLog('ERROR unmount ' + e.message); }
         try { var d = String(E.fileName).replace(/[^\/]*$/, ''); if (d) E.gameManager.FS.writeFile('/' + d + 'scph5501.bin', bb); } catch(e) {}
+        if (big) try {
+          (await big).forEach(function(b){ E.gameManager.FS.writeFile('/' + b.name, b.data, {canOwn:true}); }); big = null;
+        } catch(e) { fail('ゲームのデータを読めませんでした。\n' + errText(e)); return; }
         return go.apply(E, arguments);
       };
     };
     window.EJS_onGameStart = function(){
       started = true; startedAt = Date.now(); busy = false; applyAll(); drawPad(); layoutStage();
       if (!testRun) { curMeta.gid = gid(); metaPatch(g.id, {gid:curMeta.gid}).catch(function(){}); }
-      setTimeout(async function(){
+      (async function(){
+        for (var i = 0; i < 40 && EM().gameManager.getFrameNum() < 6; i++) await new Promise(function(r){ setTimeout(r, 50); });
         if (rec) try { await loadRec(rec); } catch(e) { toast('続きから再開できませんでした: ' + errText(e)); }
         $('loading').hidden = true;
-      }, 900);
+      })();
     };
     var s = document.createElement('script'); s.src = CDN + 'loader.js'; s.onerror = function(){ fail(CDNfail); }; document.body.append(s);
   } catch(e) { fail(errText(e)); }
+}
+async function readBig(blob){
+  var u = new Uint8Array(blob.size), STEP = 16777216, pos = 0;
+  async function lane(){ while (pos < blob.size) { var o = pos; pos += STEP; u.set(new Uint8Array(await blob.slice(o, o + STEP).arrayBuffer()), o); } }
+  await Promise.all([lane(), lane(), lane()]); return u;
 }
 function gid(){ return String(EM().fileName).split('/').pop().replace(/\.[^.]+$/, ''); }
 
@@ -343,8 +382,8 @@ function place(k){   // 中心の位置と大きさ
   else if (b.face) { x = W - s.r - u * 1.7 + b.face[0] * u * 1.02; y = base - u * 1.65 + b.face[1] * u * 1.02; }
   else if (b.side) { x = b.side < 0 ? s.l + u * .95 : W - s.r - u * .95; y = Math.max(s.t + u * (1.5 + (2 - b.row) * .92), base - u * 3.75 - (b.row - 1) * u * .92); }
   else if (b.mid) { x = W / 2 + b.mid * u * .85; y = H - s.b - u * .55; }
-  else if (k === 'menu') { x = s.l + u * .55; y = port && get('top') ? base - u * 5.2 : s.t + u * .55; if (port) y = Math.max(y, s.t + u * .55); }
-  else { x = W - s.r - u * .55; y = port && get('top') ? base - u * 5.2 : s.t + u * .55; }
+  else if (k === 'menu') { x = s.l + u * .55; y = port && get('top') ? base - u * 5.75 : s.t + u * .55; if (port) y = Math.max(y, s.t + u * .55); }
+  else { x = W - s.r - u * .55; y = port && get('top') ? base - u * 5.75 : s.t + u * .55; }
   if (o.x != null) { x = o.x * W; y = o.y * H; }
   var z = (o.s || 1) * get('padScale') / 100, h = u * b.s * z, w = u * (b.w || b.s) * z;
   return {x:Math.max(w/2, Math.min(W - w/2, x)), y:Math.max(h/2, Math.min(H - h/2, y)), w:w, h:h, off:o.off != null ? o.off : !!b.hide};
