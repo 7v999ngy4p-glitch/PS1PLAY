@@ -49,6 +49,7 @@
   .chk.bad { border-color:#e07070; } .chk.bad b { color:#e07070; }
   .chk ul { margin:6px 0; padding-left:18px; color:var(--sub); font-size:12px; word-break:break-all; }
   #logbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:150px; z-index:1000; width:auto; padding:8px 12px; font-size:12px; opacity:.75; }
+  #wake { white-space:nowrap; position:fixed; left:50%; top:45%; transform:translate(-50%,-50%); z-index:1500; width:auto; padding:22px 36px; font-size:20px; background:var(--accent); color:#fff; border:0; }
   #logbox { display:none; position:fixed; inset:0; z-index:2000; background:#000e; padding:calc(env(safe-area-inset-top) + 12px) 12px 12px; overflow:auto; }
   #logbox pre { white-space:pre-wrap; word-break:break-all; font:11px/1.5 ui-monospace,Menlo,monospace; color:#ddd; user-select:text; -webkit-user-select:text; }
   #padbtn { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:88px; z-index:20;
@@ -152,6 +153,7 @@
 <button id="back" style="display:none">← 戻る</button>
 <button id="padbtn" style="display:none">🎮</button>
 <button id="logbtn" style="display:none">記録</button>
+<button id="wake" style="display:none">タップして再開</button>
 <div id="logbox"><div class="row"><button id="logCopy">コピー</button><button id="logClose">閉じる</button></div><pre id="logText"></pre></div>
 
 <script src="disccheck.js"></script>
@@ -260,9 +262,10 @@
     var a = frames(); await new Promise(function(r){ setTimeout(r, 1000); }); var b = frames();
     var key = log.filter(function(l){ return /bios|psx|exe |cd-?rom|cdr|track|disc|region|label|ERROR|abort|memory|fail|unhandled|hle/i.test(l.t) && !/invalid core option|emulator\.min|psxMap|playlist|shader/i.test(l.t); });
     var f = function(l){ return l.t + (l.n > 1 ? '  (x' + l.n + ')' : ''); };
-    return ['PS1プレイヤー v6 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
+    return ['PS1プレイヤー v7 の記録', 'ファイル: ' + (game ? game.name + ' / ' + (game.size/1048576).toFixed(1) + ' MB' : '-'), 'BIOS: ' + usedBios,
       '診断: ' + (lastCheck ? lastCheck.title + ' / ' + lastCheck.lines.join(' / ') : 'していない'),
       '動作: ' + (b < 0 ? 'エミュレーターが応答していません' : '1秒に ' + (b - a) + ' コマ(合計 ' + b + ')'),
+      '音: ' + (audio ? audio.state : 'なし'),
       '端末: ' + navigator.userAgent, '', '--- 要点 ---'].concat(key.slice(0, 40).map(f), ['', '--- 最後の部分 ---'], log.slice(-25).map(f)).join('\n');
   }
   $('logbtn').addEventListener('click', async function(){ $('logbox').style.display = 'block'; $('logText').textContent = '調べています…'; $('logText').textContent = await logReport(); });
@@ -271,6 +274,7 @@
     navigator.clipboard.writeText($('logText').textContent).then(function(){ $('logCopy').textContent = 'コピーしました'; setTimeout(function(){ $('logCopy').textContent = 'コピー'; }, 1500); }, function(){ $('logCopy').textContent = '長押しで選択してください'; });
   });
   $('selftest').addEventListener('click', async function(){
+    unlockAudio();
     var b = $('selftest'); b.disabled = true; b.textContent = '準備中…';
     try {
       var q = await fetch('selftest.zip'); if (!q.ok) throw 0;
@@ -278,10 +282,40 @@
     } catch(e) { b.disabled = false; b.textContent = '読み込めませんでした。もう一度試す'; }
   });
 
+  // ---------- 音の許可 ----------
+  // Safariは、タップから時間が経つと音の開始を許可しない。音が出せないとエミュレーターは
+  // 映像ごと止まる(数コマで固まって真っ黒になる)。大きいゲームは展開に時間がかかるので、
+  // 「スタート」を押した瞬間に音の出口を作っておき、エミュレーターにはそれを使わせる。
+  var NativeAC = window.AudioContext || window.webkitAudioContext, audio = null;
+  function unlockAudio(){
+    if (!NativeAC) return;
+    try {
+      if (!audio || audio.state === 'closed') {
+        audio = new NativeAC();
+        var n = audio.createBufferSource(); n.buffer = audio.createBuffer(1, 1, audio.sampleRate); n.connect(audio.destination); n.start();
+        var Shared = function(o){
+          if (audio && audio.state !== 'closed' && !(o && o.sampleRate && o.sampleRate !== audio.sampleRate)) return audio;
+          return (audio = new NativeAC(o));
+        };
+        Shared.prototype = NativeAC.prototype;
+        window.AudioContext = window.webkitAudioContext = Shared;
+      }
+      if (audio.state !== 'running') audio.resume().catch(function(){});
+    } catch(e) { addLog('ERROR audio ' + e.message); }
+  }
+  ['click','touchend','pointerup','keydown'].forEach(function(ev){
+    window.addEventListener(ev, function(){ if (audio && audio.state !== 'running') unlockAudio(); }, true);
+  });
+  setInterval(function(){
+    $('wake').style.display = (started && audio && audio.state !== 'running' && !document.hidden) ? 'block' : 'none';
+  }, 500);
+  $('wake').addEventListener('click', unlockAudio);
+
   // ---------- 起動 ----------
   var CDN = 'https://cdn.emulatorjs.org/stable/data/';
   $('start').addEventListener('click', async function(){
     if (!game) return;
+    unlockAudio();   // 必ず最初に(待ち時間のある処理より前)
     $('start').disabled = true; chkRun++;
     $('home').style.display = 'none';
     $('loading').style.display = 'flex';

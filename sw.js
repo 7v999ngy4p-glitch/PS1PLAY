@@ -1,4 +1,4 @@
-const APP = 'ps1player-app-v6';
+const APP = 'ps1player-app-v7';
 const CDN = 'ps1player-cdn-v1';
 const SHELL = ['./', 'index.html', 'disccheck.js', 'openbios.bin', 'selftest.zip', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
