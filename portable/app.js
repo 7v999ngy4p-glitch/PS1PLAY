@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var VER = '2', $ = function(id){ return document.getElementById(id); }, CDN = 'https://cdn.emulatorjs.org/stable/data/';
+var VER = '3', $ = function(id){ return document.getElementById(id); }, CDN = 'https://cdn.emulatorjs.org/stable/data/';
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function btn(text, fn, cls){ var b = el('button', cls, text); b.onclick = fn; return b; }
 function toast(t){ var e = $('toast'); e.textContent = t; e.className = 'on'; clearTimeout(toast.t); toast.t = setTimeout(function(){ e.className = ''; }, 2400); }
@@ -45,7 +45,7 @@ function stGet(g, slot){ return tx('states', 'slots', 'readonly', function(t){ r
 async function stList(g){
   var out = [];
   await tx('states', 'slots', 'readonly', function(t){
-    t.objectStore('slots').openCursor(rng(g)).onsuccess = function(e){ var c = e.target.result; if (c) { out.push({slot:c.value.slot, time:c.value.time, img:c.value.img}); c.continue(); } };
+    t.objectStore('slots').openCursor(rng(g)).onsuccess = function(e){ var c = e.target.result; if (c) { out.push({slot:c.value.slot, time:c.value.time, img:c.value.img, disc:c.value.disc}); c.continue(); } };
   });
   return out.sort(function(a, b){ return b.time - a.time; });
 }
@@ -179,6 +179,8 @@ async function games(){
 }
 async function drawHome(){
   var a; try { a = await games(); } catch(e) { $('homeMsg').textContent = '一覧を読めませんでした。' + errText(e); return; }
+  var ids = {}; a.forEach(function(x){ ids[x.g.id] = 1; }); var all = a;
+  a = a.filter(function(x){ return !(x.m.parent && ids[x.m.parent]); });   // 2枚目以降は1枚目の中に入れて見せる
   a.sort(sort === 'name' ? function(x, y){ return titleOf(x.g, x.m).localeCompare(titleOf(y.g, y.m), 'ja'); } : function(x, y){ return (y.g.last || y.g.added) - (x.g.last || x.g.added); });
   urls.forEach(URL.revokeObjectURL); urls = [];
   document.documentElement.style.setProperty('--case', SIZES[sizeI] || SIZES[1]);
@@ -187,13 +189,14 @@ async function drawHome(){
   a.forEach(function(x){
     var c = el('div', 'cd'); c.dataset.id = x.g.id; var o = el('button', 'open'), k = el('span', 'case'), t = titleOf(x.g, x.m), art = x.m.cover || x.m.auto;
     if (art) { var i = el('img'); i.src = pic(art); i.alt = ''; k.append(i); } else k.append(el('span', 'blank', t));
+    if (x.m.discs) k.append(el('span', 'num', x.m.discs.length + '枚組'));
     o.append(k, el('span', 't', t)); o.onclick = function(){ tapGame(x.g); };
     var more = btn('⋯', function(){ sheetGame(x.g); }, 'more'); more.setAttribute('aria-label', t + ' のメニュー');
     c.append(o, more); $('grid').append(c);
   });
   Object.keys(prep).forEach(showPrep);
   await fillAuto(a);
-  a.forEach(function(x){ if (!x.m.fast) prepare(x.g); });
+  all.forEach(function(x){ if (!x.m.fast) prepare(x.g); });
 }
 // 前のアプリで作ったセーブがあれば、その場面を仮のジャケットにする
 async function fillAuto(a){
@@ -229,7 +232,7 @@ $('btnSettings').onclick = function(){ cur = null; curMeta = {}; openSettings();
 $('btnAdd').onclick = function(){ $('addFile').click(); };
 $('addFile').onchange = async function(e){
   var fs = [].slice.call(e.target.files); e.target.value = ''; if (!fs.length || busy) return;
-  busy = true; $('btnAdd').disabled = true; var done = 0, bad = [];
+  busy = true; $('btnAdd').disabled = true; var done = 0, bad = [], added = [];
   try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch(x) {}
   for (var i = 0; i < fs.length; i++) {
     var f = fs[i], id = f.name + '|' + f.size;
@@ -243,18 +246,104 @@ $('addFile').onchange = async function(e){
       var back = await tx('games', 'data', 'readonly', function(t){ return t.objectStore('data').get(id); });
       var a = new Uint8Array(await f.slice(-65536).arrayBuffer()), b = back && back.size === f.size ? new Uint8Array(await back.slice(-65536).arrayBuffer()) : [];
       if (a.length !== b.length || !a.every(function(v, n){ return v === b[n]; })) { await removeGame(id); throw new Error('保存した内容を確認できませんでした。もう一度試してください。'); }
-      done++;
+      done++; added.push(id);
     } catch(x) { bad.push(f.name + ': ' + errText(x)); }
   }
   busy = false; $('btnAdd').disabled = false; $('homeMsg').textContent = bad.length ? '追加できなかったファイルがあります。\n' + bad.join('\n') : '';
-  if (done) toast(done + '本追加しました'); drawHome();
+  var made = done ? await autoGroup(added).catch(function(e){ addLog('ERROR group ' + errText(e)); return []; }) : [];
+  if (done) toast(made.length ? '「' + made[0] + '」を複数枚組としてまとめました' : done + '本追加しました'); drawHome();
 };
 function removeGame(id){ delete prep[id]; return metaPatch(id, {fast:undefined, fastTry:undefined}).then(function(){ return GameStore.remove(id); }); }
+
+// ---------- 複数枚組 ----------
+// 1枚目の情報に discs:[id…]、2枚目以降に parent:1枚目のid を持たせる
+function discName(name){   // 「題名 (Disc 2).zip」などから題名と番号を取り出す
+  var n = name.replace(/\.[^.]+$/, '').normalize('NFKC'), m = /(^|[^a-z])(?:disc|disk|cd|ディスク)[\s._#-]*([1-9])(?!\d)(?:\s*(?:of|\/)\s*\d)?/i.exec(n) || /()([1-9])\s*枚目/.exec(n);
+  if (!m) return null;
+  var t = (n.slice(0, m.index) + m[1] + n.slice(m.index + m[0].length)).replace(/[(\[【]\s*[)\]】]/g, '').replace(/[\s_\-(\[【]+$/, '').replace(/\s+/g, ' ').trim();
+  return t ? {title:t, no:+m[2]} : null;
+}
+async function setGroup(ids, title){
+  var m = await metaGet(ids[0]);
+  await metaPatch(ids[0], {discs:ids, parent:undefined, title:m.title || title});
+  for (var i = 1; i < ids.length; i++) await metaPatch(ids[i], {parent:ids[0], discs:undefined});
+}
+async function ungroup(ids){ for (var i = 0; i < ids.length; i++) await metaPatch(ids[i], {discs:undefined, parent:undefined}); }
+async function autoGroup(fresh){   // 今追加したディスクが関わる組だけをまとめる(自分で外したものを勝手に戻さない)
+  var by = {}, made = [];
+  (await games()).forEach(function(x){ var d = discName(x.g.name); if (d && !x.m.parent) (by[d.title.toLowerCase()] = by[d.title.toLowerCase()] || []).push({id:x.g.id, no:d.no, title:d.title, discs:x.m.discs}); });
+  for (var k in by) {
+    var a = by[k].sort(function(p, q){ return p.no - q.no; }), lead = a[0], ok = a.length > 1 && a.some(function(x){ return fresh.indexOf(x.id) >= 0; }) && lead.no === 1 && a.every(function(x, i){ return !i || x.no !== a[i-1].no; }) && !a.slice(1).some(function(x){ return x.discs; });
+    if (!ok) continue;
+    if (lead.discs) { var have = lead.discs, add = a.slice(1).filter(function(x){ return have.indexOf(x.id) < 0; }); if (!add.length) continue; await setGroup(have.concat(add.map(function(x){ return x.id; })), lead.title); }
+    else await setGroup(a.map(function(x){ return x.id; }), lead.title);
+    made.push(lead.title);
+  }
+  return made;
+}
+async function sheetGroup(g, m){
+  var a = await games(), name = {}; a.forEach(function(x){ name[x.g.id] = titleOf(x.g, x.m) === x.g.name.replace(/\.[^.]+$/, '') ? titleOf(x.g, x.m) : x.g.name; });
+  if (m.discs) return sheet([el('h2', '', 'ディスクの組み合わせ')].concat(m.discs.map(function(id, i){ return el('p', '', 'ディスク' + (i+1) + ': ' + (name[id] || '(見つかりません)')); }), [
+    btn('まとめるのをやめる', async function(){ await ungroup(m.discs); closeSheet(); drawHome(); }), btn('閉じる', closeSheet)]));
+  var pick = [g.id], rest = a.filter(function(x){ return x.g.id !== g.id && !x.m.parent && !x.m.discs; });
+  if (!rest.length) return sheet([el('h2', '', 'ディスクをまとめる'), el('p', '', 'まとめる相手がありません。2枚目以降のディスクも「ゲームを追加」で入れてください。'), btn('閉じる', closeSheet)]);
+  var go = btn('この順番でまとめる', async function(){ await setGroup(pick, titleOf(g, m)); closeSheet(); toast(pick.length + '枚組にしました'); drawHome(); }, 'pri');
+  var bs = rest.map(function(x){ var b = btn(name[x.g.id], function(){ var i = pick.indexOf(x.g.id); if (i < 0) pick.push(x.g.id); else pick.splice(i, 1); show(); }); b.dataset.id = x.g.id; return b; });
+  function show(){ bs.forEach(function(b){ var i = pick.indexOf(b.dataset.id); b.textContent = (i < 0 ? '' : 'ディスク' + (i+1) + ': ') + name[b.dataset.id]; b.classList.toggle('picked', i >= 0); }); go.disabled = pick.length < 2; }
+  show(); sheet([el('h2', '', 'ディスクをまとめる'), el('p', '', 'ディスク1: ' + name[g.id] + '\n続きのディスクを、2枚目から順番にタップしてください。')].concat(bs, [go, btn('閉じる', closeSheet)]));
+}
+// 1枚分の中身を読む。メモリを節約するため、呼ばれたときに1枚だけ読む
+async function discBlobs(d){
+  var f = await GameStore.get(d.id); if (!f) throw new Error('ディスクのデータが見つかりません。もう一度追加してください。');
+  if (!d.zip) return [{name:'disc.' + d.ext, blob:f}];
+  var a = await DiscCheck.discs(f);
+  if (!a) {   // 展開の準備ができていない端末では、その場で展開する
+    var ps = []; await DiscCheck.toStored(f, function(p){ $('loadText').textContent = 'ディスクを展開中… ' + Math.floor(p * 100) + '%'; }, async function(b){ ps.push(b); });
+    a = await DiscCheck.discs(new Blob(ps));
+  }
+  if (!a || !a[d.sub]) throw new Error('ディスクのデータを読めませんでした。'); return a[d.sub].files;
+}
+async function discList(g, m){
+  var ids = m.discs || [g.id], out = [];
+  for (var i = 0; i < ids.length; i++) {
+    var f = await GameStore.get(ids[i]), nm = ids[i].replace(/\|\d+$/, ''), n; if (!f) throw new Error('ディスク' + (i+1) + 'のデータが見つかりません。もう一度追加してください。');
+    if (/\.7z$/i.test(nm) && ids.length > 1) throw new Error('7zは複数枚組に使えません。zipで追加し直してください。');
+    n = await DiscCheck.names(f);
+    if (!n) { out.push({id:ids[i], zip:false, ext:nm.split('.').pop().toLowerCase()}); continue; }
+    var c = n.filter(function(x){ return /\.cue$/i.test(x); }).length; if (!c && ids.length > 1) throw new Error('ディスク' + (i+1) + 'のzipにcueが入っていません。');
+    for (var k = 0; k < c; k++) out.push({id:ids[i], zip:true, ext:'cue', sub:k});
+  }
+  return out;
+}
+var discSet = null, curDisc = 0;   // discSet: 今のゲームの全ディスク
+function discPath(i, n){ return '/d' + (i+1) + '/' + n; }
+async function readDisc(i){ return Promise.all((await discBlobs(discSet[i])).map(async function(f){ return {name:f.name, data:await readBig(f.blob)}; })); }
+function putDisc(F, i, fs){ fs.forEach(function(f){ F.writeFile(discPath(i, f.name), f.data, {canOwn:true}); }); }
+function dropDisc(F, i){ F.readdir('/d' + (i+1)).forEach(function(n){ if (n !== '.' && n !== '..') F.truncate(discPath(i, n), 0); }); }
+var swapping = false;
+async function swapDisc(i, settle){
+  var E = EM(), F = E.gameManager.FS, old = curDisc; if (i === old || swapping) return; swapping = true;
+  var was = E.paused; if (!was) E.pause(); $('loading').hidden = false; $('loadText').textContent = 'ディスク' + (i+1) + 'を読み込み中…';
+  try {
+    // 2枚を同時にメモリへ載せない。止めている間に前のディスクを降ろしてから、次を読む
+    dropDisc(F, old);
+    try { putDisc(F, i, await readDisc(i)); }
+    catch(e) { putDisc(F, old, await readDisc(old)); throw e; }
+    E.gameManager.setCurrentDisk(i); curDisc = i;
+    if (settle) { E.play(); await new Promise(function(r){ setTimeout(r, 3000); }); }   // ふたの開け閉めが終わるのを待つ
+  } finally { swapping = false; $('loading').hidden = true; if (was && !settle && !E.paused) E.pause(); if (!was && E.paused) E.play(); }
+}
+function sheetSwap(){
+  sheet([el('h2', '', 'どのディスクを入れる?')].concat(discSet.map(function(d, i){
+    var b = btn('ディスク' + (i+1) + (i === curDisc ? '(今入っています)' : ''), async function(){ closeSheet(); try { await swapDisc(i); closeMenu(); toast('ディスク' + (i+1) + 'に入れ替えました'); } catch(e) { toast('入れ替えられませんでした: ' + errText(e)); } });
+    b.disabled = i === curDisc; return b;
+  }), [btn('やめる', closeSheet)]));
+}
 
 // ---------- ゲームごとのシート ----------
 function closeSheet(){ $('sheet').hidden = true; }
 $('sheet').onclick = function(e){ if (e.target === $('sheet')) closeSheet(); };
-function sheet(nodes){ var c = $('sheet').firstElementChild; c.textContent = ''; c.append.apply(c, nodes); $('sheet').hidden = false; c.scrollTop = 0; }
+function sheet(nodes){ nodes = nodes.filter(Boolean); var c = $('sheet').firstElementChild; c.textContent = ''; c.append.apply(c, nodes); $('sheet').hidden = false; c.scrollTop = 0; }
 async function tapGame(g){
   if (busy) return; unlockAudio();
   var m = await metaGet(g.id), s = m.gid ? await stList(m.gid).catch(function(){ return []; }) : [];
@@ -262,41 +351,44 @@ async function tapGame(g){
   sheet([el('h2', '', titleOf(g, m)), btn('続きから(' + when(s[0].time) + ')', function(){ launch(g, m, s[0].slot); }, 'pri'), btn('最初から起動', function(){ launch(g, m, null); }), btn('閉じる', closeSheet)]);
 }
 async function sheetGame(g){
-  var m = await metaGet(g.id), again = function(){ sheetGame(g); drawHome(); };
-  var ns = [el('h2', '', titleOf(g, m)), el('p', '', g.name + ' / ' + mb(g.size)),
+  var m = await metaGet(g.id), size = m.discs ? m.discs.reduce(function(n, id){ return n + +id.split('|').pop(); }, 0) : g.size, again = function(){ sheetGame(g); drawHome(); };
+  var ns = [el('h2', '', titleOf(g, m)), el('p', '', (m.discs ? m.discs.length + '枚組' : g.name) + ' / ' + mb(size)),
     btn('このゲームの設定', function(){ closeSheet(); cur = g; curMeta = m; openSettings(); }),
     btn('ジャケット画像を選ぶ', function(){ $('coverFile').onchange = async function(e){ var f = e.target.files[0]; e.target.value = ''; if (!f) return; try { await metaPatch(g.id, {cover:await thumb(f, true)}); again(); } catch(x) { toast(errText(x)); } }; $('coverFile').click(); })];
   if (m.cover) ns.push(btn('画像を外す(ゲームの場面に戻す)', async function(){ await metaPatch(g.id, {cover:undefined}); again(); }));
   ns.push(btn('名前を変える', function(){
       var i = el('input'); i.type = 'text'; i.value = titleOf(g, m); i.setAttribute('aria-label', '名前');
       sheet([el('h2', '', '名前を変える'), i, btn('決定', async function(){ await metaPatch(g.id, {title:i.value.trim() || undefined}); closeSheet(); drawHome(); }, 'pri'), btn('やめる', closeSheet)]); i.focus();
-    }), btn('データを診断する', function(){ diagnose(g); }),
+    }), btn(m.discs ? 'ディスクの組み合わせ' : 'ほかのディスクとまとめる(複数枚組)', function(){ sheetGroup(g, m); }), m.discs ? btn('起動するディスクを選ぶ', function(){
+      sheet([el('h2', '', 'どのディスクから起動する?')].concat(m.discs.map(function(id, i){ return btn('ディスク' + (i+1), function(){ launch(g, m, null, null, i); }); }), [btn('閉じる', closeSheet)]));
+    }) : '', btn('データを診断する', function(){ diagnose(g, m); }),
     btn('ゲームを削除', async function(){
-      if (!confirm('「' + titleOf(g, m) + '」を削除しますか?\n(PS1プレイヤーの一覧からも消えます。セーブは消えません)')) return;
-      try { await removeGame(g.id); closeSheet(); drawHome(); } catch(e) { toast('削除できませんでした。' + errText(e)); }
+      if (!confirm('「' + titleOf(g, m) + '」を削除しますか?\n(' + (m.discs ? m.discs.length + '枚とも消えます。' : '') + 'PS1プレイヤーの一覧からも消えます。セーブは消えません)')) return;
+      try { var ids = m.discs || [g.id]; if (m.discs) await ungroup(ids); for (var i = 0; i < ids.length; i++) await removeGame(ids[i]); closeSheet(); drawHome(); } catch(e) { toast('削除できませんでした。' + errText(e)); }
     }, 'warn'), btn('閉じる', closeSheet));
   sheet(ns);
 }
-async function diagnose(g){
-  var p = el('p', '', '診断中…'), run = diagnose.n = (diagnose.n || 0) + 1; sheet([el('h2', '', 'データの診断'), p, btn('閉じる', closeSheet)]);
-  var r; try {
-    var f = await GameStore.get(g.id);
-    r = await DiscCheck.check(new File([f], g.name), function(x){ p.textContent = '診断中… ' + Math.floor(x * 100) + '%'; });
-  } catch(e) { r = {level:'bad', title:'診断できませんでした', lines:[errText(e)], next:''}; }
-  if (run !== diagnose.n || $('sheet').hidden) return;
-  var d = el('div', 'res ' + r.level), ul = el('ul'); r.lines.forEach(function(t){ ul.append(el('li', '', t)); }); d.append(el('b', '', r.title), ul); if (r.next) d.append(el('div', '', r.next));
-  p.replaceWith(d);
+async function diagnose(g, m){
+  var run = diagnose.n = (diagnose.n || 0) + 1, ids = m && m.discs || [g.id], box = el('div', 'results'); sheet([el('h2', '', 'データの診断'), box, btn('閉じる', closeSheet)]);
+  for (var i = 0; i < ids.length; i++) {
+    var p = el('p', '', '診断中…'), hd = ids.length > 1 ? 'ディスク' + (i+1) + ': ' : '', r; box.append(p);
+    try { var f = await GameStore.get(ids[i]); r = await DiscCheck.check(new File([f], ids[i].replace(/\|\d+$/, '')), function(x){ p.textContent = hd + '診断中… ' + Math.floor(x * 100) + '%'; }); }
+    catch(e) { r = {level:'bad', title:'診断できませんでした', lines:[errText(e)], next:''}; }
+    if (run !== diagnose.n || $('sheet').hidden) return;
+    var d = el('div', 'res ' + r.level), ul = el('ul'); r.lines.forEach(function(t){ ul.append(el('li', '', t)); }); d.append(el('b', '', hd + r.title), ul); if (r.next) d.append(el('div', '', r.next)); p.replaceWith(d);
+  }
 }
 
 // ---------- 起動 ----------
 var started = false, paused = false, fast = false, startedAt = 0, rotated = false, leaving = false, testRun = false, CDNfail = 'エミュレーターを読み込めませんでした。\nネット接続を確認して、もう一度開いてください。';
 function fail(t){ $('loading').hidden = false; $('loadText').textContent = t; document.querySelector('.disc').hidden = true; if (!fail.b) { fail.b = btn('一覧に戻る', function(){ leaving = true; location.reload(); }); $('loading').append(fail.b); } }
-async function launch(g, m, slot, blob){
+async function launch(g, m, slot, blob, boot){
   if (busy) return; busy = true; unlockAudio(); closeSheet();
   cur = g; curMeta = m; testRun = !!blob; $('home').hidden = true; $('play').hidden = false; $('loadText').textContent = titleOf(g, m) + '\n読み込み中…';
   layoutStage(); drawPad();
   try {
-    if (!blob && !m.fast) { await prepare(g); $('loadText').textContent = titleOf(g, m) + '\n読み込み中…'; }
+    if (!blob && m.discs) for (var pi = 0; pi < m.discs.length; pi++) { if (!(await metaGet(m.discs[pi])).fast) { $('loadText').textContent = titleOf(g, m) + '\n準備中…'; await prepare({id:m.discs[pi], size:+m.discs[pi].split('|').pop()}); } }
+    else if (!blob && !m.fast) { await prepare(g); $('loadText').textContent = titleOf(g, m) + '\n読み込み中…'; }
     var f = blob || await GameStore.get(g.id);
     if (!f) throw new Error('ゲームのデータが見つかりません。もう一度追加してください。');
     await f.slice(0, 16).arrayBuffer();
@@ -308,7 +400,13 @@ async function launch(g, m, slot, blob){
 
     // 展開済みなら、大きいデータはエミュレーターの展開を通さず、そのまま渡す(待っている間に先に読み始める)
     var sp = await DiscCheck.split(f).catch(function(){ return null; }), big = null;
-    if (sp) { big = Promise.all(sp.big.map(async function(b){ return {name:b.name, data:await readBig(b.blob)}; })); big.catch(function(){}); f = sp.small; }
+    discSet = blob ? null : await discList(g, m); if (discSet && discSet.length < 2) discSet = null;
+    if (discSet) {   // 複数枚組: 全ディスクの一覧(m3u)を渡し、中身は今回使う1枚だけ読み込む。
+      // セーブの中に「何番目のディスクか」が記録されるので、一覧の並びは決して変えないこと
+      curDisc = rec ? rec.disc || 0 : boot || 0; if (curDisc >= discSet.length) curDisc = 0;
+      var name = m.gid || await findGid(g) || g.name.replace(/\.[^.]+$/, '');   // 1枚目だけで遊んでいたときのセーブを引き継ぐ名前
+      big = readDisc(curDisc); big.catch(function(){}); f = DiscCheck.smallZip([{name:name + '.m3u', text:discSet.map(function(d, i){ return 'd' + (i+1) + '/disc.' + d.ext; }).join('\n') + '\n'}]);
+    } else if (sp) { big = Promise.all(sp.big.map(async function(b){ return {name:b.name, data:await readBig(b.blob)}; })); big.catch(function(){}); f = sp.small; }
 
     var opts = {}; Object.keys(BY).forEach(function(k){ if (k.indexOf(P) === 0) opts[k] = String(get(k)); }); opts['save-save-interval'] = '0'; opts['ff-ratio'] = get('ff');
     window.EJS_player = '#game'; window.EJS_core = 'psx'; window.EJS_pathtodata = CDN; window.EJS_gameUrl = new File([f], g.name); window.EJS_gameName = g.name.replace(/\.[^.]+$/, '');
@@ -317,18 +415,25 @@ async function launch(g, m, slot, blob){
     window.EJS_ready = function(){
       var E = window.EJS_emulator; if (!E || typeof E.startGame !== 'function') return; E.debug = true;
       var go = E.startGame;
+      E.setupDisksMenu = function(){};   // 付属のディスクメニューは起動を失敗させるので使わない(自前のメニューがある)
       E.startGame = async function(){
         // 終了処理が保存領域を外して、空の状態を端末に書き込むのを防ぐ
         try { var F = E.gameManager.FS, un = F.unmount; F.unmount = function(p){ if (p !== '/data/saves') return un.apply(F, arguments); }; } catch(e) { addLog('ERROR unmount ' + e.message); }
         try { var d = String(E.fileName).replace(/[^\/]*$/, ''); if (d) E.gameManager.FS.writeFile('/' + d + 'scph5501.bin', bb); } catch(e) {}
         if (big) try {
-          (await big).forEach(function(b){ E.gameManager.FS.writeFile('/' + b.name, b.data, {canOwn:true}); }); big = null;
+          var got = await big, FS = E.gameManager.FS; big = null;
+          if (discSet) {
+            discSet.forEach(function(d, i){ FS.mkdir('/d' + (i+1)); if (i !== curDisc) FS.writeFile(discPath(i, 'disc.' + d.ext), ''); });
+            putDisc(FS, curDisc, got); dropLast(FS, '/data/saves');
+            if (curDisc) startWith(FS, String(E.fileName).replace(/\.[^.]+$/, ''), curDisc);
+          } else got.forEach(function(b){ FS.writeFile('/' + b.name, b.data, {canOwn:true}); });
+          got = null;
         } catch(e) { fail('ゲームのデータを読めませんでした。\n' + errText(e)); return; }
         return go.apply(E, arguments);
       };
     };
     window.EJS_onGameStart = function(){
-      started = true; startedAt = Date.now(); busy = false; applyAll(); drawPad(); layoutStage();
+      started = true; startedAt = Date.now(); busy = false; if (discSet) dropLast(EM().gameManager.FS, '/data/saves'); applyAll(); drawPad(); layoutStage();
       if (!testRun) { curMeta.gid = gid(); metaPatch(g.id, {gid:curMeta.gid}).catch(function(){}); }
       (async function(){
         for (var i = 0; i < 40 && EM().gameManager.getFrameNum() < 6; i++) await new Promise(function(r){ setTimeout(r, 50); });
@@ -339,6 +444,13 @@ async function launch(g, m, slot, blob){
     var s = document.createElement('script'); s.src = CDN + 'loader.js'; s.onerror = function(){ fail(CDNfail); }; document.body.append(s);
   } catch(e) { fail(errText(e)); }
 }
+// 2枚目以降から始めるときは、エミュレーターの「最後に入れていたディスク」の記録(.ldci)を使って指定する
+function startWith(F, name, i){
+  var t = JSON.stringify({version:'1.0', image_index:i, image_path:discPath(i, 'disc.' + discSet[i].ext)});
+  ['/data/saves', '/data/saves/PCSX-ReARMed'].forEach(function(d){ if (!F.analyzePath(d).exists) F.mkdir(d); F.writeFile(d + '/' + name + '.ldci', t); });
+}
+// 残っていると次に勝手に使われるので、起動の前後に消す
+function dropLast(F, dir){ F.readdir(dir).forEach(function(n){ if (n === '.' || n === '..') return; var p = dir + '/' + n; if (F.isDir(F.stat(p).mode)) dropLast(F, p); else if (/\.ldci$/.test(n)) F.unlink(p); }); }
 async function readBig(blob){
   var u = new Uint8Array(blob.size), STEP = 16777216, pos = 0;
   async function lane(){ while (pos < blob.size) { var o = pos; pos += STEP; u.set(new Uint8Array(await blob.slice(o, o + STEP).arrayBuffer()), o); } }
@@ -494,7 +606,7 @@ async function takeSnap(withPic){
 async function stPut(slot, s, quick){
   var g = gid(), d = s.state, z = 0;
   if (!quick && typeof CompressionStream !== 'undefined') { d = await pipe(d, new CompressionStream('gzip')); z = 1; }
-  var rec = {slot:slot, time:s.time, img:s.img, z:z, state:d};
+  var rec = {slot:slot, time:s.time, img:s.img, z:z, state:d}; if (discSet) rec.disc = curDisc;
   await tx('states', 'slots', 'readwrite', function(t){
     var o = t.objectStore('slots');
     if (slot === 'auto' && !rotated) { var q = o.get(g + '|auto'); q.onsuccess = function(){ if (q.result) { q.result.slot = 'prev'; o.put(q.result, g + '|prev'); } o.put(rec, g + '|auto'); }; }
@@ -505,6 +617,7 @@ async function stPut(slot, s, quick){
 }
 async function loadRec(rec){
   var d = rec.z ? await pipe(rec.state, new DecompressionStream('gzip')) : new Uint8Array(rec.state), E = EM();
+  if (discSet && (rec.disc || 0) !== curDisc && (rec.disc || 0) < discSet.length) await swapDisc(rec.disc || 0, true);
   if (E.paused) E.play(); paused = false; E.gameManager.loadState(d);
 }
 async function autoSave(withPic){
@@ -526,7 +639,8 @@ async function openMenu(){
   if (!EM() || paused || openMenu.busy) return; openMenu.busy = true; releaseAll();
   try { snap = await takeSnap(true); } catch(e) { snap = null; }
   EM().pause(); paused = true; openMenu.busy = false;
-  $('mFast').textContent = '早送り: ' + (fast ? '入' : '切'); $('menu').hidden = false; $('menu').scrollTop = 0; drawSlots();
+  $('mFast').textContent = '早送り: ' + (fast ? '入' : '切'); $('mDisc').hidden = !discSet; if (discSet) $('mDisc').textContent = 'ディスクを入れ替える(今: ' + (curDisc+1) + '/' + discSet.length + ')';
+  $('menu').hidden = false; $('menu').scrollTop = 0; drawSlots();
 }
 function closeMenu(){ $('menu').hidden = true; snap = null; if (EM() && EM().paused) EM().play(); paused = false; drawPad(); }
 async function drawSlots(){
@@ -534,7 +648,7 @@ async function drawSlots(){
   box.textContent = '';
   [['auto','自動保存'],['prev','1つ前の自動保存']].filter(function(x){ return by[x[0]]; }).concat([1,2,3,4,5,6].map(function(n){ return [String(n), 'セーブ ' + n]; })).forEach(function(x){
     var r = by[x[0]], row = el('div', 'slot'), i = el(r && r.img ? 'img' : 'div', 'pic'), t = el('div'), d = el('div', 'do'), auto = x[0] === 'auto' || x[0] === 'prev'; row.dataset.slot = x[0];
-    if (r && r.img) { i.src = pic(r.img); i.alt = ''; } t.append(el('b', '', x[1]), el('small', '', r ? when(r.time) : '空き'));
+    if (r && r.img) { i.src = pic(r.img); i.alt = ''; } t.append(el('b', '', x[1]), el('small', '', r ? when(r.time) + (discSet ? ' / ディスク' + ((r.disc || 0) + 1) : '') : '空き'));
     if (!auto) d.append(btn('セーブ', async function(){
       if (!snap) return toast('今はセーブできません。ゲームに戻ってからもう一度開いてください'); if (r && !confirm(x[1] + '(' + when(r.time) + ')に上書きしますか?')) return;
       this.disabled = true; try { await stPut(x[0], snap); toast(x[1] + ' に保存しました'); } catch(e) { toast('保存できませんでした: ' + errText(e)); } drawSlots();
@@ -544,7 +658,7 @@ async function drawSlots(){
   });
 }
 function setFast(v){ fast = v; if (EM()) EM().changeSettingOption('fastForward', v ? 'enabled' : 'disabled'); update(); $('mFast').textContent = '早送り: ' + (v ? '入' : '切'); }
-$('mResume').onclick = closeMenu; $('mFast').onclick = function(){ setFast(!fast); closeMenu(); };
+$('mDisc').onclick = sheetSwap; $('mResume').onclick = closeMenu; $('mFast').onclick = function(){ setFast(!fast); closeMenu(); };
 $('mSettings').onclick = function(){ openSettings(); }; $('mLayout').onclick = openEditor; $('mLog').onclick = showLog;
 $('mReset').onclick = function(){ if (!confirm('ゲームを最初から起動し直しますか?\n(保存していない進行は失われます)')) return; closeMenu(); EM().gameManager.restart(); };
 $('mExit').onclick = async function(){

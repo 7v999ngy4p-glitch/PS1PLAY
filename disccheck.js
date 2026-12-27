@@ -260,6 +260,7 @@
     return {hs:hs, tail:dir.concat([e])};
   }
   function storedZip(files){ var h = heads(files), out = []; files.forEach(function(f, i){ out.push(h.hs[i]); out = out.concat(f.parts); }); return new Blob(out.concat(h.tail)); }
+  function smallZip(fs){ return storedZip(fs.map(function(f){ var b = new TextEncoder().encode(f.text); return {name:f.name, size:b.length, crc:crc32(0, b), parts:[b]}; })); }
   // 圧縮されたzipを無圧縮のzipに変え、小分けにして sink(Blob, 番号) へ渡す。もともと無圧縮か、対象外なら null
   async function toStored(file, onProgress, sink){
     if (ascii(await bytes(file.slice(0, 2)), 0, 2) !== 'PK') return null;
@@ -293,10 +294,23 @@
     return {small:storedZip(small), big:big};
   }
 
+  // 展開済みのzipを、cueごとの「ディスク1枚分」に分ける。[{files:[{name, blob}]}] で、先頭が disc.cue
+  async function discs(file){
+    var en = await openZip(file), out = [];
+    if (en.some(function(e){ return e.method !== 0; })) return null;
+    var cues = en.filter(function(e){ return ext(e.name) === 'cue'; }).sort(function(a, b){ return a.name.localeCompare(b.name, 'en', {numeric:true}); });
+    for (var i = 0; i < cues.length; i++) {
+      var dir = cues[i].name.replace(/[^\/]*$/, ''), cb = await cues[i].raw(), fs = [{name:'disc.cue', blob:cb}], refs = parseCue(text(await bytes(cb)));
+      for (var k = 0; k < refs.length; k++) { var e = en.filter(function(x){ return x.name === dir + refs[k].name; })[0]; if (!e) throw new Error('cueに書かれた「' + base(refs[k].name) + '」がzipの中にありません'); fs.push({name:refs[k].name, blob:await e.raw()}); }
+      out.push({files:fs});
+    }
+    return out;
+  }
+
   // zipの中のファイル名一覧(zip以外は null)
   async function names(file){
     var h = await bytes(file.slice(0, 2)); if (ascii(h, 0, 2) !== 'PK') return null;
     return (await openZip(file)).map(function(e){ return e.name; });
   }
-  g.DiscCheck = {check:check, names:names, toStored:toStored, split:split, edc:edc};
+  g.DiscCheck = {check:check, names:names, toStored:toStored, split:split, discs:discs, smallZip:smallZip, edc:edc};
 })(typeof window !== 'undefined' ? window : globalThis);
