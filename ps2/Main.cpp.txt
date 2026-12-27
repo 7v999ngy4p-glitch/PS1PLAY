@@ -1,4 +1,6 @@
 #include <cstdio>
+#include <atomic>
+#include <thread>
 #include <emscripten/bind.h>
 #include "Ps2VmJs.h"
 #include "GSH_OpenGLJs.h"
@@ -13,6 +15,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
 EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_context = 0;
 std::shared_ptr<CInputProviderEmscripten> g_inputProvider;
 CSH_OpenAL* g_soundHandler = nullptr;
+std::atomic<bool> g_gsReady{false};
 
 int main(int argc, const char** argv)
 {
@@ -38,19 +41,37 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
 	return true;
 }
 
-extern "C" void initVm()
+extern "C" void initVm(int useWorkerContext)
 {
+	if(!useWorkerContext)
+	{
 	EmscriptenWebGLContextAttributes attr;
 	emscripten_webgl_init_context_attributes(&attr);
 	attr.majorVersion = 2;
 	attr.minorVersion = 0;
 	attr.alpha = false;
+	attr.antialias = false;
+	attr.depth = false;
+	attr.stencil = false;
 	g_context = emscripten_webgl_create_context("#outputCanvas", &attr);
 	assert(g_context >= 0);
+	}
 
 	g_virtualMachine = new CPs2VmJs();
 	g_virtualMachine->Initialize();
-	g_virtualMachine->CreateGSHandler(CGSH_OpenGLJs::GetFactoryFunction(g_context));
+
+	// Creating a WebGL context in a worker needs the main thread to stay responsive, so the wait
+	// happens on a helper thread. The page polls gsReady() and then calls initVm2().
+	std::thread([]() {
+		g_virtualMachine->CreateGSHandler(CGSH_OpenGLJs::GetFactoryFunction(g_context));
+		g_gsReady = true;
+	}).detach();
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int gsReady() { return g_gsReady ? 1 : 0; }
+
+extern "C" EMSCRIPTEN_KEEPALIVE void initVm2()
+{
 
 	{
 		//Size here needs to match the size of the canvas in HTML file.

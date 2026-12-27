@@ -1,0 +1,69 @@
+#include "GSH_OpenGLJs.h"
+#include <emscripten/em_js.h>
+
+// The GS thread owns its own WebGL context (OffscreenCanvas), so GL calls are not proxied to the
+// main thread one by one. Finished frames are sent to the page as ImageBitmaps.
+EM_JS_DEPS(GsWorkerContext, "$GL");
+EM_JS(int, GsCreateWorkerContext, (int w, int h), {
+	try {
+		var c = new OffscreenCanvas(w, h);
+		var x = c.getContext('webgl2', {alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance'});
+		if(!x) return 0;
+		c.addEventListener('webglcontextlost', function() { postMessage({cmd: 'callHandler', handler: 'psLost', args: []}); });
+		self.psCanvas = c;
+		return GL.registerContext(x, {majorVersion: 2, minorVersion: 0, enableExtensionsByDefault: true});
+	} catch(e) { return 0; }
+});
+EM_JS(void, GsPostFrame, (int* pending), {
+	// Wait until the page has shown earlier frames, so drawing never runs ahead of the display
+	var end = performance.now() + 100;
+	for(;;)
+	{
+		var v = Atomics.load(HEAP32, pending >> 2);
+		if(v < 2) break;
+		var left = end - performance.now();
+		if(left <= 0) { GLctx.flush(); return; }
+		Atomics.wait(HEAP32, pending >> 2, v, left);
+	}
+	Atomics.add(HEAP32, pending >> 2, 1);
+	var b = self.psCanvas.transferToImageBitmap();
+	postMessage({cmd: 'callHandler', handler: 'psFrame', args: [b]}, [b]);
+});
+int g_pendingFrames = 0;
+extern "C" EMSCRIPTEN_KEEPALIVE void frameShown()
+{
+	__atomic_fetch_sub(&g_pendingFrames, 1, __ATOMIC_SEQ_CST);
+	emscripten_futex_wake(&g_pendingFrames, 1);
+}
+
+CGSH_OpenGLJs::CGSH_OpenGLJs(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context)
+    : m_context(context)
+{
+}
+
+CGSH_OpenGL::FactoryFunction CGSH_OpenGLJs::GetFactoryFunction(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context)
+{
+	return [context]() { return new CGSH_OpenGLJs(context); };
+}
+
+void CGSH_OpenGLJs::InitializeImpl()
+{
+	if(m_context == 0)
+	{
+		m_ownContext = true;
+		m_context = GsCreateWorkerContext(640, 480);
+		if(m_context == 0) printf("ERROR no WebGL2 in worker\r\n");
+	}
+	emscripten_webgl_make_context_current(m_context);
+	CGSH_OpenGL::InitializeImpl();
+}
+
+void CGSH_OpenGLJs::ReleaseImpl()
+{
+	CGSH_OpenGL::ReleaseImpl();
+}
+
+void CGSH_OpenGLJs::PresentBackbuffer()
+{
+	if(m_ownContext) GsPostFrame(&g_pendingFrames);
+}

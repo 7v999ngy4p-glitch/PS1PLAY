@@ -1,0 +1,1 @@
+try { var c = new OffscreenCanvas(16, 16), g = c.getContext('webgl2'); if (!g) throw new Error('WebGL2なし'); g.clearColor(1, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); var b = c.transferToImageBitmap(); postMessage({b:b}, [b]); } catch(e) { postMessage({err:String(e.message || e)}); }

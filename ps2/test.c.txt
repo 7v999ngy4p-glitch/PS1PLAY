@@ -1,0 +1,42 @@
+// PS2の動作確認: 青い背景の上を四角が動く。毎コマ、四角をたくさん描いて負荷もかける
+typedef unsigned long long u64; typedef unsigned u32;
+static u64 pk[65536] __attribute__((aligned(64)));
+#define W(a,v) (*(volatile u32*)(a)=(v))
+#define R(a) (*(volatile u32*)(a))
+static inline void sd(u32 a,u64 v){ u32 lo=v,hi=v>>32; asm volatile(".set push\n.set mips3\n.set noat\n dsll32 $8,%1,0\n dsll32 $9,%2,0\n dsrl32 $8,$8,0\n or $8,$8,$9\n sd $8,0(%0)\n.set pop"::"r"(a),"r"(lo),"r"(hi):"$8","$9","memory"); }
+static void crt(void){ asm volatile("li $4,1\n li $5,2\n li $6,1\n li $3,2\n syscall\n nop":::"$2","$3","$4","$5","$6","$7","$8","$9","$10","$11","$12","$13","$14","$15","$24","$25","memory"); }
+static int n; static void ad(u32 reg,u64 v){ pk[n++]=v; pk[n++]=reg; }
+static void rect(int x,int y,int w,int h,u32 c){ ad(0x00,6); ad(0x01,c|0x80000000u); ad(0x05,((u64)(x+1728)<<4)|((u64)(y+1936)<<20)); ad(0x05,((u64)(x+w+1728)<<4)|((u64)(y+h+1936)<<20)); }
+static void send(void){ pk[0]=(u64)(n/2-1)|(1<<15)|((u64)1<<60); pk[1]=0xE; asm volatile("li $3,0x64\n li $4,0\n syscall\n nop":::"$2","$3","$4","$5","$6","$7","$8","$9","$10","$11","$12","$13","$14","$15","$24","$25","memory");
+  u32 a=(u32)pk&0x1fffffff; while(R(0x1000A000)&0x100); W(0x1000A010,a); W(0x1000A020,n/2); W(0x1000A000,0x101); while(R(0x1000A000)&0x100); }
+
+#ifndef N
+#define N 600
+#endif
+static u32 im[64*64] __attribute__((aligned(64)));
+static u32 hue(int i){ i&=255; int s=i/43,f=(i%43)*6; int r=0,g=0,b=0; if(f>255)f=255; switch(s){case 0:r=255;g=f;break;case 1:r=255-f;g=255;break;case 2:g=255;b=f;break;case 3:g=255-f;b=255;break;case 4:r=f;b=255;break;default:r=255;b=255-f;} return r|g<<8|b<<16|0x80000000u; }
+static void up(int bp,int bw,int psm,int w,int h,int bytes){ n=2; ad(0x50,((u64)(bp|(bw<<16)|(psm<<24))<<32)); ad(0x51,0); ad(0x52,(u64)w|((u64)h<<32)); ad(0x53,0); int q=bytes/16; pk[0]=(u64)(n/2-1)|((u64)1<<60); pk[1]=0xE; pk[n++]=(u64)q|(1<<15)|((u64)2<<58); pk[n++]=0; for(int i=0;i<bytes/8;i++) pk[n++]=(u64)im[i*2]|((u64)im[i*2+1]<<32);
+  asm volatile("li $3,0x64\n li $4,0\n syscall\n nop":::"$2","$3","$4","$5","$6","$7","$8","$9","$10","$11","$12","$13","$14","$15","$24","$25","memory"); while(R(0x1000A000)&0x100); W(0x1000A010,(u32)pk&0x1fffffff); W(0x1000A020,n/2); W(0x1000A000,0x101); while(R(0x1000A000)&0x100); }
+static u64 T(int bp,int bw,int psm,int cb){ return (u64)bp|((u64)bw<<14)|((u64)psm<<20)|((u64)6<<26)|((u64)6<<30)|((u64)1<<34)|((u64)1<<35)|((u64)cb<<37)|((u64)1<<61); }
+static void spr(int x,int y,int w,int h){ ad(0x00,6|0x10|0x100); ad(0x01,0x80808080u); ad(0x03,0); ad(0x05,((u64)(x+1728)<<4)|((u64)(y+1936)<<20)); ad(0x03,(64<<4)|(64<<20)); ad(0x05,((u64)(x+w+1728)<<4)|((u64)(y+h+1936)<<20)); }
+int run(void){
+  crt(); W(0x1000E000,1);
+  sd(0x12000000,0xFF62); sd(0x12000070,(u64)10<<9); sd(0x12000080,((u64)2559<<32)|((u64)447<<44)|(3u<<23)|636|(50u<<12)); sd(0x12000090,(u64)10<<9); sd(0x120000A0,((u64)2559<<32)|((u64)447<<44)|(3u<<23)|636|(50u<<12)); sd(0x120000E0,0);
+  unsigned char*b=(void*)im; unsigned short*hw=(void*)im; int i,x,y;
+  for(y=0;y<64;y++)for(x=0;x<64;x++) im[y*64+x]=hue(x*4+y); up(8000,1,0,64,64,16384);
+  for(y=0;y<64;y++)for(x=0;x<64;x++){ u32 c=hue(x*4+y*2); hw[y*64+x]=((c>>3)&31)|((c>>11)&31)<<5|((c>>19)&31)<<10|0x8000; } up(8200,1,2,64,64,8192);
+  for(y=0;y<64;y++)for(x=0;x<64;x++) b[y*64+x]=(x*4+y*3); up(8400,2,0x13,64,64,4096);
+  for(i=0;i<2048;i++) b[i]=((i%32)*2/4)|((((i%32)*2+1)/4)<<4); up(8600,1,0x14,64,64,2048);
+  for(i=0;i<256;i++){ int k=(i&~0x18)|((i&8)<<1)|((i&16)>>1); im[k]=hue(i); } up(8800,1,0,16,16,1024);
+  for(i=0;i<16;i++) im[i]=hue(i*16); up(8900,1,0,8,2,64);
+  u64 t[4]={T(8000,1,0,0),T(8200,1,2,0),T(8400,2,0x13,8800),T(8600,1,0x14,8900)};
+  int d=4; x=0; for(;;){
+    n=2; ad(0x4C,(u64)10<<16); ad(0x4E,(u64)1<<32|140); ad(0x18,((u64)1728<<4)|((u64)(1936<<4)<<32)); ad(0x40,((u64)639<<16)|((u64)447<<48)); ad(0x1A,1); ad(0x46,1); ad(0x47,0x30000); ad(0x14,0); ad(0x08,5);
+    rect(0,0,640,448,0x804020);
+    for(i=0;i<N;i++){ ad(0x06,t[i&3]); spr((i*37)%620,240+(i*53)%170,16,16); }
+    for(i=0;i<4;i++){ ad(0x06,t[i]); spr(10+i*156,30,150,150); }
+    rect(x,190,60,40,0x20c020); x+=d; if(x<=0||x>=560) d=-d; send();
+    sd(0x12001000,8); while(!(R(0x12001000)&8));
+  }
+}
+asm(".globl _start\n.set noreorder\n_start: lui $29,0x01f0\n jal run\n nop\n");
