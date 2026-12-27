@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作2', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作3', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -36,11 +36,14 @@ function unlock(){
 
 // ---------- 起動 ----------
 $('pick').onclick = function(){ $('in').click(); };
-$('in').onchange = function(e){
-  var f = e.target.files[0]; if (!f) return;
-  var ok = /\.(iso|chd|cso|isz|bin)$/i.test(f.name); file = ok ? f : null; $('go').disabled = !ok;
+$('in').onchange = function(e){ choose(e.target.files[0]); };
+// iPadでは「ファイル」から引っぱってきて放しても渡せる
+['dragover','drop'].forEach(function(n){ window.addEventListener(n, function(e){ e.preventDefault(); if (n === 'drop' && !playing && e.dataTransfer.files[0]) choose(e.dataTransfer.files[0]); }); });
+function choose(f){
+  if (!f) return;
+  var ok = /\.(iso|chd|cso|isz|bin|img|dat)$/i.test(f.name); file = ok ? f : null; $('go').disabled = !ok;
   $('file').textContent = ok ? f.name + ' / ' + (f.size / 1073741824).toFixed(2) + ' GB' : 'この種類のファイルは使えません。.iso を選んでください(zipは展開してから)。';
-};
+}
 $('go').onclick = function(){ start(file, false); };
 $('test').onclick = async function(){ unlock(); $('test').disabled = true; try { var r = await fetch('test.elf'); if (!r.ok) throw 0; start(new File([await r.blob()], 'test.elf'), true); } catch(e) { $('msg').textContent = 'テスト用プログラムを読み込めませんでした。'; $('test').disabled = false; } };
 function step(m){ stage = m; add('段階: ' + m); $('load').textContent = m + '…'; }
@@ -77,7 +80,7 @@ async function start(f, isTest){
     M._initVm2();
     step(isTest ? 'テスト用プログラムの起動' : 'ゲームの起動');
     if (isTest) { M.FS.writeFile('/test.elf', new Uint8Array(await f.arrayBuffer())); M.bootElf('/test.elf'); }
-    else { M.discImageDevice.setFile(f); M.bootDiscImage('game.' + f.name.split('.').pop().toLowerCase()); }
+    else { M.discImageDevice.setFile(f); M.bootDiscImage('game.' + (/\.(chd|cso|isz)$/i.exec(f.name) || [0, 'iso'])[1].toLowerCase()); }
     t0 = Date.now(); setInterval(tick, 1000);
   } catch(e) { fail(e); }
 }
