@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>PS2お試し</title><meta name="theme-color" content="#101418">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="PS2お試し">
+<link rel="apple-touch-icon" href="../portable/icon-180.png"><link rel="icon" href="../portable/icon-192.png">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:#101418;color:#eef1f3;font:15px/1.65 -apple-system,"Hiragino Sans","Yu Gothic UI",sans-serif}
+button{font:inherit;color:inherit;background:#27313c;border:1px solid #3a4856;border-radius:8px;min-height:46px;padding:10px 16px;touch-action:manipulation}button:disabled{opacity:.45}button.pri{background:#f2b04b;border-color:#f2b04b;color:#1c1403;font-weight:700}
+#home{max-width:600px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 22px) 18px 40px;display:grid;gap:16px}#home h1{font-size:21px;margin:0}#home p{margin:0}.dim{color:#9fadb9;font-size:14px}#msg{white-space:pre-line}#file{overflow-wrap:anywhere}
+#play{position:fixed;inset:0;background:#000;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#outputCanvas{position:absolute;display:block;outline:0;background:#000}
+#bar{position:absolute;top:calc(env(safe-area-inset-top) + 6px);left:calc(env(safe-area-inset-left) + 10px);right:calc(env(safe-area-inset-right) + 10px);display:flex;gap:8px;align-items:center;z-index:5}#bar button{min-height:38px;padding:5px 13px;font-size:13px;background:#1c242dcc}
+#fps{font-variant-numeric:tabular-nums;font-size:13px;background:#000a;border-radius:6px;padding:3px 9px;margin-left:auto}
+#pad{position:absolute;inset:0;z-index:4;touch-action:none}.b{position:absolute;transform:translate(-50%,-50%);display:grid;place-items:center;border:2px solid #ffffffa0;border-radius:50%;background:#10151a99;color:#fff;font-weight:700;opacity:.65;pointer-events:none}.b.p{border-radius:12px}.b.on{background:#ffffffb0;color:#000}
+#load{position:absolute;inset:0;display:grid;place-items:center;text-align:center;white-space:pre-line;z-index:3;pointer-events:none;padding:20px}
+#log{position:fixed;inset:0;background:#101418;z-index:20;overflow:auto;padding:calc(env(safe-area-inset-top) + 14px) 14px 30px}#log pre{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,Menlo,monospace;user-select:text;-webkit-user-select:text}
+a{color:#f2b04b}
+</style></head><body>
+<main id="home">
+  <h1>PS2お試し</h1>
+  <p>PS2のゲームを1本起動して、この端末でどのくらいの速さで動くかを見るための試作です。</p>
+  <p class="dim">セーブはまだできません。閉じると最初からになります。</p>
+  <button id="pick">ゲーム(ISO)を選ぶ</button><input type="file" id="in" hidden>
+  <p id="file" class="dim">自分のディスクから吸い出したISOを選んでください。吸い出しには <a href="ps2dump.zip">PS2吸い出し(Windows用)</a> が使えます。</p>
+  <button id="go" class="pri" disabled>スタート</button>
+  <button id="test">動作テスト(ゲームなしで確認)</button>
+  <p id="msg" role="status" class="dim"></p>
+</main>
+<section id="play" hidden>
+  <canvas id="outputCanvas" width="640" height="480" tabindex="0"></canvas>
+  <div id="load"></div><div id="pad"></div>
+  <div id="bar"><button id="back">終わる</button><button id="rec">記録</button><button id="snd" hidden>🔇 音を出す</button><span id="fps"></span></div>
+</section>
+<section id="log" hidden><button id="cp">コピー</button> <button id="cl">閉じる</button><pre id="lt"></pre></section>
+<script>window.PSLog=function(m){(window.__l=window.__l||[]).push(String(m))}</script>
+<script src="../portable/shared.js"></script><script src="Play.js"></script><script src="app.js"></script>
+</body></html>
