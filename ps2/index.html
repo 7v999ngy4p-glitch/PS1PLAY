@@ -23,12 +23,18 @@ a{color:#f2b04b}
 <main id="home">
   <h1>PS2お試し</h1>
   <p>PS2のゲームを1本起動して、この端末でどのくらいの速さで動くかを見るための試作です。</p>
-  <button id="pick">ゲーム(ISO)を選ぶ</button><input type="file" id="in" hidden>
-  <p id="file" class="dim">自分のディスクから吸い出したISOを選んでください。iPhone・iPadで選べないときは、ファイル名の最後を .iso から .bin に変えると選べることがあります。吸い出しには <a href="ps2dump.zip">PS2吸い出し(Windows用)</a> が使えます。</p>
+  <button id="pick">ゲーム(ISO)を選ぶ</button><input type="file" id="in" accept="*/*" hidden>
+  <p id="file" class="dim" style="white-space:pre-line">自分のディスクから吸い出したISOを選んでください。吸い出しには <a href="ps2dump.zip">PS2吸い出し(Windows用)</a> が使えます。</p>
   <button id="cont" class="pri" hidden>続きから</button>
   <button id="go" class="pri" disabled>スタート</button>
   <button id="test">動作テスト(ゲームなしで確認)</button>
   <p id="msg" role="status" class="dim"></p>
+  <details><summary>ファイルを選べないとき(iPhone・iPad)</summary>
+    <p class="dim">ファイルが薄く表示されて押せない、押しても反応しないときは、上から順に試してください。</p>
+    <button id="pick2">別の画面で選ぶ</button><input type="file" id="in2" multiple hidden>
+    <button id="pick3">フォルダごと選ぶ</button><input type="file" id="in3" webkitdirectory multiple hidden>
+    <p class="dim">「フォルダごと選ぶ」は、ゲームのファイルだけを入れたフォルダを作って、それを開きます。<br>ファイルに雲のマークが付いていたら、まだ端末に入っていません。「ファイル」アプリで長押しして「今すぐダウンロード」を選んでください。<br>「ファイル」アプリを横に並べて、ゲームをこの画面まで引っぱってきても渡せます。</p>
+  </details>
 </main>
 <section id="play" hidden>
   <canvas id="outputCanvas" width="640" height="480" tabindex="0"></canvas>

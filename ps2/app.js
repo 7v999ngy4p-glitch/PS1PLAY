@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作9', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作10', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -35,15 +35,33 @@ function unlock(){
 ['click','touchend','pointerup','keydown'].forEach(function(e){ window.addEventListener(e, function(){ if (dead()) unlock(); }, true); });
 
 // ---------- 起動 ----------
-$('pick').onclick = function(){ $('in').click(); };
-$('in').onchange = function(e){ choose(e.target.files[0]); };
+// iPadの選択画面は知らない種類のファイルを選べなくすることがあるので、選び方を3通り用意し、種類は中身で見分ける
+var pickT = 0;
+function picking(on){ clearTimeout(pickT); if (on) pickT = setTimeout(function(){ $('file').textContent = 'ファイルを待っています…\n大きいファイルは、選んでからここに出るまで数分かかることがあります。'; }, 1500); }
+[['pick','in'], ['pick2','in2'], ['pick3','in3']].forEach(function(x){
+  var i = $(x[1]); $(x[0]).onclick = function(){ i.value = ''; picking(true); i.click(); };
+  i.onchange = function(){ picking(false); pickFrom([].slice.call(i.files)); };
+  i.addEventListener('cancel', function(){ picking(false); $('file').textContent = file ? file.name : 'ファイルは選ばれませんでした。下の「選べないとき」も試してください。'; });
+});
 // iPadでは「ファイル」から引っぱってきて放しても渡せる
-['dragover','drop'].forEach(function(n){ window.addEventListener(n, function(e){ e.preventDefault(); if (n === 'drop' && !playing && e.dataTransfer.files[0]) choose(e.dataTransfer.files[0]); }); });
-function choose(f){
-  if (!f) return;
-  var ok = /\.(iso|chd|cso|isz|bin|img|dat)$/i.test(f.name); file = ok ? f : null; $('go').disabled = !ok;
-  $('cont').hidden = true; if (ok) findCont(f);
-  $('file').textContent = ok ? f.name + ' / ' + (f.size / 1073741824).toFixed(2) + ' GB' : 'この種類のファイルは使えません。.iso を選んでください(zipは展開してから)。';
+['dragover','drop'].forEach(function(n){ window.addEventListener(n, function(e){ e.preventDefault(); if (n === 'drop' && !playing && e.dataTransfer.files[0]) pickFrom([].slice.call(e.dataTransfer.files)); }); });
+async function kind(f){
+  var rd = async function(o, n){ return String.fromCharCode.apply(null, new Uint8Array(await f.slice(o, o + n).arrayBuffer())); }, h = await rd(0, 8);
+  if (h === 'MComprHD') return 'chd'; if (h.slice(0, 4) === 'CISO') return 'cso'; if (h.slice(0, 4) === 'IsZ!') return 'isz';
+  if (await rd(32769, 5) === 'CD001' || await rd(37657, 5) === 'CD001' || await rd(37649, 5) === 'CD001') return 'iso';
+  return h.slice(0, 2) === 'PK' ? 'zip' : '';
+}
+var kindOf = '';
+async function pickFrom(list){
+  list.sort(function(a, b){ return b.size - a.size; }); add('選んだファイル: ' + list.length + '個 ' + list.slice(0, 5).map(function(f){ return f.name + ' ' + f.size; }).join(', '));
+  if (!list.length) { $('file').textContent = 'ファイルを受け取れませんでした。'; return; }
+  file = null; $('go').disabled = true; $('cont').hidden = true; $('file').textContent = 'ファイルを確認中…'; var bad = '', zipped = false;
+  for (var i = 0; i < Math.min(list.length, 20); i++) {
+    var f = list[i], k = ''; try { k = await kind(f); } catch(e) { bad = e.message || String(e); add('ERROR ファイルを読めない ' + f.name + ' ' + bad); continue; }
+    if (k === 'zip') zipped = true;
+    else if (k) { file = f; kindOf = k; $('go').disabled = false; $('file').textContent = f.name + ' / ' + (f.size / 1073741824).toFixed(2) + ' GB'; findCont(f); return; }
+  }
+  $('file').textContent = bad ? 'ファイルを読めませんでした(' + bad + ')。\niCloudなどに置いてある場合は、先に「このiPad内」へ保存してください。' : zipped ? 'zipは展開してから選んでください。' : 'PS2のディスクのファイルが見つかりませんでした(中身を確認しました)。';
 }
 $('go').onclick = function(){ start(file, false); };
 // 同じISOのセーブがあれば、いちばん新しいものから始められるようにする
@@ -101,7 +119,7 @@ async function start(f, isTest){
     var ring = await soundRing(); add('音: ' + (ring ? '専用スレッド' : '従来')); M._initVm2(ring ? 1 : 0);
     step(isTest ? 'テスト用プログラムの起動' : 'ゲームの起動');
     if (isTest) { M.FS.writeFile('/test.elf', new Uint8Array(await f.arrayBuffer())); M.bootElf('/test.elf'); }
-    else { await cardLoad(); M.discImageDevice.setFile(f); M.bootDiscImage('game.' + (/\.(chd|cso|isz)$/i.exec(f.name) || [0, 'iso'])[1].toLowerCase()); }
+    else { await cardLoad(); M.discImageDevice.setFile(f); M.bootDiscImage('game.' + kindOf); }
     t0 = Date.now(); setInterval(tick, 1000);
   } catch(e) { fail(e); }
 }
