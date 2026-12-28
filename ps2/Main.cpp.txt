@@ -12,6 +12,8 @@
 #include "input/PH_GenericInput.h"
 #include "InputProviderEmscripten.h"
 #include "ui_shared/StatsManager.h"
+#include "FrameLimiter.h"
+#include <algorithm>
 #include "DefaultAppConfig.h"
 
 CPs2VmJs* g_virtualMachine = nullptr;
@@ -79,6 +81,16 @@ extern "C" EMSCRIPTEN_KEEPALIVE void setPowerSave(int enabled)
 	if(auto gs = g_virtualMachine->GetGSHandler()) gs->m_skipRepeats = (enabled != 0);
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void setAxis(int axis, int value)
+{
+	if(g_inputProvider && (axis >= 0) && (axis < 4)) g_inputProvider->OnAxis(axis, std::clamp(value, 0, 255));
+}
+
+//1: normal, 0: as fast as possible
+extern "C" EMSCRIPTEN_KEEPALIVE void setSpeed(float speed) { CFrameLimiter::g_speed = speed; }
+
+extern "C" EMSCRIPTEN_KEEPALIVE int isRunning() { return g_virtualMachine->GetStatus() == CVirtualMachine::RUNNING; }
+
 extern "C" EMSCRIPTEN_KEEPALIVE uint8* soundRing() { return reinterpret_cast<uint8*>(&g_soundRing); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void initVm2(int useSoundRing)
@@ -120,19 +132,14 @@ extern "C" EMSCRIPTEN_KEEPALIVE void initVm2(int useSoundRing)
 		bindingManager.SetSimpleBinding(0, PS2::CControllerInfo::R2, CInputProviderEmscripten::MakeBindingTarget("Key9"));
 		bindingManager.SetSimpleBinding(0, PS2::CControllerInfo::R3, CInputProviderEmscripten::MakeBindingTarget("Key0"));
 
-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_LEFT_X,
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyF"),
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyH"));
-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_LEFT_Y,
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyT"),
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyG"));
-
-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_RIGHT_X,
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyJ"),
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyL"));
-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_RIGHT_Y,
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyI"),
-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyK"));
+		//0: left X, 1: left Y, 2: right X, 3: right Y
+		static const PS2::CControllerInfo::BUTTON axes[4] = {PS2::CControllerInfo::ANALOG_LEFT_X, PS2::CControllerInfo::ANALOG_LEFT_Y,
+		                                                     PS2::CControllerInfo::ANALOG_RIGHT_X, PS2::CControllerInfo::ANALOG_RIGHT_Y};
+		for(uint32 i = 0; i < 4; i++)
+		{
+			bindingManager.SetSimpleBinding(0, axes[i], CInputProviderEmscripten::MakeAxisTarget(i));
+			g_inputProvider->OnAxis(i, BINDINGTARGET::AXIS_NEUTRAL);
+		}
 	}
 
 	if(useSoundRing)

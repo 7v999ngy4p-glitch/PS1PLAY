@@ -397,7 +397,7 @@ index 0000000..0efed60
 +	}
 +}
 diff --git a/Source/FrameLimiter.cpp b/Source/FrameLimiter.cpp
-index 0d050fa..6b10bf9 100644
+index 0d050fa..8c6bb22 100644
 --- a/Source/FrameLimiter.cpp
 +++ b/Source/FrameLimiter.cpp
 @@ -1,6 +1,10 @@
@@ -411,17 +411,18 @@ index 0d050fa..6b10bf9 100644
  
  CFrameLimiter::CFrameLimiter()
  {
-@@ -33,6 +37,41 @@ void CFrameLimiter::EndFrame()
+@@ -33,6 +37,42 @@ void CFrameLimiter::EndFrame()
  {
  	assert(m_frameStarted);
  
 +#ifdef __EMSCRIPTEN__
 +	//Deadlines follow each other at a fixed interval, so time lost in a frame (or by sleeping for too long)
 +	//is recovered by the next ones. Otherwise the game always runs a bit slow and there's not enough sound.
-+	if(m_minFrameDuration.count() != 0)
++	float speed = g_speed;
++	if((m_minFrameDuration.count() != 0) && (speed > 0))
 +	{
 +		auto now = std::chrono::high_resolution_clock::now();
-+		m_deadline += m_minFrameDuration;
++		m_deadline += std::chrono::microseconds(static_cast<int64>(m_minFrameDuration.count() / speed));
 +		if((now > (m_deadline + std::chrono::milliseconds(250))) || (m_deadline > (now + std::chrono::milliseconds(250))))
 +		{
 +			//Too far (paused, loading), start over
@@ -453,7 +454,7 @@ index 0d050fa..6b10bf9 100644
  	//Add current frame time to array
  	{
  		auto currentFrameTime = std::chrono::high_resolution_clock::now();
-@@ -59,7 +98,7 @@ void CFrameLimiter::EndFrame()
+@@ -59,7 +99,7 @@ void CFrameLimiter::EndFrame()
  			SetWaitableTimer(m_timer, &ft, 0, NULL, NULL, 0);
  			WaitForSingleObject(m_timer, INFINITE);
  		}
@@ -463,10 +464,28 @@ index 0d050fa..6b10bf9 100644
  		auto currentTime = std::chrono::high_resolution_clock::now();
  		auto targetTime = currentTime + delay;
 diff --git a/Source/FrameLimiter.h b/Source/FrameLimiter.h
-index 36e8b93..21d25ac 100644
+index 36e8b93..d2c919e 100644
 --- a/Source/FrameLimiter.h
 +++ b/Source/FrameLimiter.h
-@@ -32,6 +32,8 @@ private:
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <atomic>
+ #include <chrono>
+ #include "Types.h"
+ 
+@@ -10,6 +11,10 @@
+ class CFrameLimiter
+ {
+ public:
++#ifdef __EMSCRIPTEN__
++	//Fast forward: 1 is normal speed, 0 is as fast as possible
++	static inline std::atomic<float> g_speed = 1.0f;
++#endif
+ 	CFrameLimiter();
+ 	~CFrameLimiter();
+ 
+@@ -32,6 +37,8 @@ private:
  	std::chrono::microseconds m_minFrameDuration = std::chrono::microseconds(0);
  	bool m_frameStarted = false;
  	TimePoint m_lastFrameTime;
@@ -5581,13 +5600,14 @@ index cf3518e..606b798 100644
 +target_link_options(Play PRIVATE "-sMAXIMUM_MEMORY=536870912")
 +target_link_options(Play PRIVATE "-sSTACK_SIZE=1048576")
 diff --git a/Source/ui_js/GSH_OpenGLJs.cpp b/Source/ui_js/GSH_OpenGLJs.cpp
-index 5c98e96..9384755 100644
+index 5c98e96..9fd4124 100644
 --- a/Source/ui_js/GSH_OpenGLJs.cpp
 +++ b/Source/ui_js/GSH_OpenGLJs.cpp
-@@ -1,4 +1,47 @@
+@@ -1,4 +1,50 @@
  #include "GSH_OpenGLJs.h"
 +#include <emscripten/em_js.h>
 +#include "../PerfStats.h"
++#include "../FrameLimiter.h"
 +
 +// The GS thread owns its own WebGL context (OffscreenCanvas), so GL calls are not proxied to the
 +// main thread one by one. Finished frames are sent to the page as ImageBitmaps.
@@ -5602,7 +5622,9 @@ index 5c98e96..9384755 100644
 +		return GL.registerContext(x, {majorVersion: 2, minorVersion: 0, enableExtensionsByDefault: true});
 +	} catch(e) { return 0; }
 +});
-+EM_JS(void, GsPostFrame, (int* pending, double* stats), {
++EM_JS(void, GsPostFrame, (int* pending, double* stats, int fast), {
++	// Fast forward: don't let the display slow things down
++	if(fast && (Atomics.load(HEAP32, pending >> 2) > 0)) return;
 +	// Wait until the page has shown earlier frames, so drawing never runs ahead of the display
 +	var start = performance.now();
 +	var end = start + 100;
@@ -5632,7 +5654,7 @@ index 5c98e96..9384755 100644
  
  CGSH_OpenGLJs::CGSH_OpenGLJs(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context)
      : m_context(context)
-@@ -12,6 +55,12 @@ CGSH_OpenGL::FactoryFunction CGSH_OpenGLJs::GetFactoryFunction(EMSCRIPTEN_WEBGL_
+@@ -12,6 +58,12 @@ CGSH_OpenGL::FactoryFunction CGSH_OpenGLJs::GetFactoryFunction(EMSCRIPTEN_WEBGL_
  
  void CGSH_OpenGLJs::InitializeImpl()
  {
@@ -5645,11 +5667,11 @@ index 5c98e96..9384755 100644
  	emscripten_webgl_make_context_current(m_context);
  	CGSH_OpenGL::InitializeImpl();
  }
-@@ -23,4 +72,5 @@ void CGSH_OpenGLJs::ReleaseImpl()
+@@ -23,4 +75,5 @@ void CGSH_OpenGLJs::ReleaseImpl()
  
  void CGSH_OpenGLJs::PresentBackbuffer()
  {
-+	if(m_ownContext) GsPostFrame(&g_pendingFrames, PerfStats::g_data.gs);
++	if(m_ownContext) GsPostFrame(&g_pendingFrames, PerfStats::g_data.gs, (CFrameLimiter::g_speed != 1.0f) ? 1 : 0);
  }
 diff --git a/Source/ui_js/GSH_OpenGLJs.h b/Source/ui_js/GSH_OpenGLJs.h
 index 68eb2cc..997eb19 100644
@@ -5661,11 +5683,41 @@ index 68eb2cc..997eb19 100644
  	EMSCRIPTEN_WEBGL_CONTEXT_HANDLE m_context = 0;
 +	bool m_ownContext = false;
  };
+diff --git a/Source/ui_js/InputProviderEmscripten.cpp b/Source/ui_js/InputProviderEmscripten.cpp
+index 763bc0f..d3aed5d 100644
+--- a/Source/ui_js/InputProviderEmscripten.cpp
++++ b/Source/ui_js/InputProviderEmscripten.cpp
+@@ -111,3 +111,13 @@ void CInputProviderEmscripten::OnKeyUp(const EM_UTF8* code)
+ {
+ 	OnInput(MakeBindingTarget(code), 0);
+ }
++
++BINDINGTARGET CInputProviderEmscripten::MakeAxisTarget(uint32 axis)
++{
++	return BINDINGTARGET(PROVIDER_ID, DeviceIdType{{0}}, 0x10000 + axis, BINDINGTARGET::KEYTYPE::AXIS);
++}
++
++void CInputProviderEmscripten::OnAxis(uint32 axis, uint32 value)
++{
++	OnInput(MakeAxisTarget(axis), value);
++}
+diff --git a/Source/ui_js/InputProviderEmscripten.h b/Source/ui_js/InputProviderEmscripten.h
+index dbd0592..77b14ba 100644
+--- a/Source/ui_js/InputProviderEmscripten.h
++++ b/Source/ui_js/InputProviderEmscripten.h
+@@ -13,4 +13,7 @@ public:
+ 
+ 	void OnKeyDown(const EM_UTF8*);
+ 	void OnKeyUp(const EM_UTF8*);
++
++	static BINDINGTARGET MakeAxisTarget(uint32 axis);
++	void OnAxis(uint32 axis, uint32 value);
+ };
 diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
-index 999e24c..19599f1 100644
+index 999e24c..9abe681 100644
 --- a/Source/ui_js/Main.cpp
 +++ b/Source/ui_js/Main.cpp
-@@ -1,8 +1,14 @@
+@@ -1,11 +1,19 @@
  #include <cstdio>
 +#include <atomic>
 +#include "PerfStats.h"
@@ -5680,7 +5732,12 @@ index 999e24c..19599f1 100644
  #include "input/PH_GenericInput.h"
  #include "InputProviderEmscripten.h"
  #include "ui_shared/StatsManager.h"
-@@ -13,6 +19,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
++#include "FrameLimiter.h"
++#include <algorithm>
+ #include "DefaultAppConfig.h"
+ 
+ CPs2VmJs* g_virtualMachine = nullptr;
+@@ -13,6 +21,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
  EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_context = 0;
  std::shared_ptr<CInputProviderEmscripten> g_inputProvider;
  CSH_OpenAL* g_soundHandler = nullptr;
@@ -5688,7 +5745,7 @@ index 999e24c..19599f1 100644
  
  int main(int argc, const char** argv)
  {
-@@ -38,19 +45,44 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
+@@ -38,19 +47,54 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
  	return true;
  }
  
@@ -5728,6 +5785,16 @@ index 999e24c..19599f1 100644
 +	if(auto gs = g_virtualMachine->GetGSHandler()) gs->m_skipRepeats = (enabled != 0);
 +}
 +
++extern "C" EMSCRIPTEN_KEEPALIVE void setAxis(int axis, int value)
++{
++	if(g_inputProvider && (axis >= 0) && (axis < 4)) g_inputProvider->OnAxis(axis, std::clamp(value, 0, 255));
++}
++
++//1: normal, 0: as fast as possible
++extern "C" EMSCRIPTEN_KEEPALIVE void setSpeed(float speed) { CFrameLimiter::g_speed = speed; }
++
++extern "C" EMSCRIPTEN_KEEPALIVE int isRunning() { return g_virtualMachine->GetStatus() == CVirtualMachine::RUNNING; }
++
 +extern "C" EMSCRIPTEN_KEEPALIVE uint8* soundRing() { return reinterpret_cast<uint8*>(&g_soundRing); }
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE void initVm2(int useSoundRing)
@@ -5735,8 +5802,31 @@ index 999e24c..19599f1 100644
  
  	{
  		//Size here needs to match the size of the canvas in HTML file.
-@@ -103,6 +135,14 @@ extern "C" void initVm()
- 		                                       CInputProviderEmscripten::MakeBindingTarget("KeyK"));
+@@ -88,21 +132,24 @@ extern "C" void initVm()
+ 		bindingManager.SetSimpleBinding(0, PS2::CControllerInfo::R2, CInputProviderEmscripten::MakeBindingTarget("Key9"));
+ 		bindingManager.SetSimpleBinding(0, PS2::CControllerInfo::R3, CInputProviderEmscripten::MakeBindingTarget("Key0"));
+ 
+-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_LEFT_X,
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyF"),
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyH"));
+-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_LEFT_Y,
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyT"),
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyG"));
+-
+-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_RIGHT_X,
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyJ"),
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyL"));
+-		bindingManager.SetSimulatedAxisBinding(0, PS2::CControllerInfo::ANALOG_RIGHT_Y,
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyI"),
+-		                                       CInputProviderEmscripten::MakeBindingTarget("KeyK"));
++		//0: left X, 1: left Y, 2: right X, 3: right Y
++		static const PS2::CControllerInfo::BUTTON axes[4] = {PS2::CControllerInfo::ANALOG_LEFT_X, PS2::CControllerInfo::ANALOG_LEFT_Y,
++		                                                     PS2::CControllerInfo::ANALOG_RIGHT_X, PS2::CControllerInfo::ANALOG_RIGHT_Y};
++		for(uint32 i = 0; i < 4; i++)
++		{
++			bindingManager.SetSimpleBinding(0, axes[i], CInputProviderEmscripten::MakeAxisTarget(i));
++			g_inputProvider->OnAxis(i, BINDINGTARGET::AXIS_NEUTRAL);
++		}
  	}
  
 +	if(useSoundRing)
@@ -5750,7 +5840,7 @@ index 999e24c..19599f1 100644
  	{
  		g_soundHandler = new CSH_OpenAL();
  		g_virtualMachine->CreateSoundHandler(CSH_OpenALProxy::GetFactoryFunction(g_soundHandler));
-@@ -139,10 +179,69 @@ void clearStats()
+@@ -139,10 +186,69 @@ void clearStats()
  	CStatsManager::GetInstance().ClearStats();
  }
  

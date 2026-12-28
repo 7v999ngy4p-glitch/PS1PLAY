@@ -1,50 +1,88 @@
 <!DOCTYPE html>
-<html lang="ja"><head><meta charset="utf-8">
+<html lang="ja">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
-<title>PS2お試し</title><meta name="theme-color" content="#101418">
-<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="PS2お試し">
-<link rel="apple-touch-icon" href="../portable/icon-180.png"><link rel="icon" href="../portable/icon-192.png">
-<style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}[hidden]{display:none!important}
-html,body{margin:0;height:100%;background:#101418;color:#eef1f3;font:15px/1.65 -apple-system,"Hiragino Sans","Yu Gothic UI",sans-serif}
-button{font:inherit;color:inherit;background:#27313c;border:1px solid #3a4856;border-radius:8px;min-height:46px;padding:10px 16px;touch-action:manipulation}button:disabled{opacity:.45}button.pri{background:#f2b04b;border-color:#f2b04b;color:#1c1403;font-weight:700}
-#home{max-width:600px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 22px) 18px 40px;display:grid;gap:16px}#home h1{font-size:21px;margin:0}#home p{margin:0}.dim{color:#9fadb9;font-size:14px}#msg{white-space:pre-line}#file{overflow-wrap:anywhere}
-#play{position:fixed;inset:0;background:#000;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-#outputCanvas{position:absolute;display:block;outline:0;background:#000}
-#bar{position:absolute;top:calc(env(safe-area-inset-top) + 6px);left:calc(env(safe-area-inset-left) + 10px);right:calc(env(safe-area-inset-right) + 10px);display:flex;gap:8px;align-items:center;z-index:5}#bar button{min-height:38px;padding:5px 13px;font-size:13px;background:#1c242dcc}
-#fps{font-variant-numeric:tabular-nums;font-size:13px;background:#000a;border-radius:6px;padding:3px 9px;margin-left:auto}
-#pad{position:absolute;inset:0;z-index:4;touch-action:none}.b{position:absolute;transform:translate(-50%,-50%);display:grid;place-items:center;border:2px solid #ffffffa0;border-radius:50%;background:#10151a99;color:#fff;font-weight:700;opacity:.65;pointer-events:none}.b.p{border-radius:12px}.b.on{background:#ffffffb0;color:#000}
-#load{position:absolute;inset:0;display:grid;place-items:center;text-align:center;white-space:pre-line;z-index:3;pointer-events:none;padding:20px}
-#log{position:fixed;inset:0;background:#101418;z-index:20;overflow:auto;padding:calc(env(safe-area-inset-top) + 14px) 14px 30px}#log pre{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,Menlo,monospace;user-select:text;-webkit-user-select:text}
-a{color:#f2b04b}
-#save{position:fixed;inset:0;background:#101418;z-index:20;overflow:auto;padding:calc(env(safe-area-inset-top) + 14px) 14px 30px}#slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;margin:14px 0}.slot{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:#1a2129;border-radius:10px;padding:10px}.slot>div,.slot .pic{grid-column:1/-1}.pic{width:100%;aspect-ratio:4/3;background:#000;border-radius:6px;object-fit:cover}
-#toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 60px);transform:translateX(-50%);background:#000c;border-radius:8px;padding:8px 16px;z-index:30;pointer-events:none}
-</style></head><body>
+<title>PS2ポータブル</title>
+<meta name="theme-color" content="#12171d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PS2ポータブル">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
 <main id="home">
-  <h1>PS2お試し</h1>
-  <p>PS2のゲームを1本起動して、この端末でどのくらいの速さで動くかを見るための試作です。</p>
-  <button id="pick">ゲーム(ISO)を選ぶ</button><input type="file" id="in" accept="*/*" hidden>
-  <p id="file" class="dim" style="white-space:pre-line">自分のディスクから吸い出したISOを選んでください。吸い出しには <a href="ps2dump.zip">PS2吸い出し(Windows用)</a> が使えます。</p>
-  <button id="cont" class="pri" hidden>続きから</button>
-  <button id="go" class="pri" disabled>スタート</button>
-  <button id="test">動作テスト(ゲームなしで確認)</button>
-  <p id="msg" role="status" class="dim"></p>
-  <p><label><input type="checkbox" id="eco" checked> 省エネ(同じ絵を描き直さず、端末の熱と電池の減りを抑える)</label><br><span class="dim">動きや絵がおかしいときは切ってみてください。</span></p>
-  <details><summary>ファイルを選べないとき(iPhone・iPad)</summary>
-    <p class="dim">ファイルが薄く表示されて押せない、押しても反応しないときは、上から順に試してください。</p>
-    <button id="pick2">別の画面で選ぶ</button><input type="file" id="in2" multiple hidden>
-    <button id="pick3">フォルダごと選ぶ</button><input type="file" id="in3" webkitdirectory multiple hidden>
-    <p class="dim">「フォルダごと選ぶ」は、ゲームのファイルだけを入れたフォルダを作って、それを開きます。<br>ファイルに雲のマークが付いていたら、まだ端末に入っていません。「ファイル」アプリで長押しして「今すぐダウンロード」を選んでください。<br>「ファイル」アプリを横に並べて、ゲームをこの画面まで引っぱってきても渡せます。</p>
-  </details>
+  <header class="top">
+    <h1>PS2ポータブル</h1>
+    <div class="acts">
+      <button id="btnSize" class="icon" aria-label="ジャケットの大きさを変える"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg></button>
+      <button id="btnSettings" class="icon" aria-label="設定"><svg viewBox="0 0 24 24"><path d="M3 6h11v2H3zM18 6h3v2h-3zM14 4h4v6h-4zM3 16h3v2H3zM10 16h11v2H10zM6 14h4v6H6z"/></svg></button>
+      <button id="btnAdd" class="pri">ゲームを追加</button>
+      <input type="file" id="addFile" accept="*/*" multiple hidden><input type="file" id="addFile2" multiple hidden><input type="file" id="addDir" webkitdirectory multiple hidden><input type="file" id="linkFile" accept="*/*" hidden>
+    </div>
+  </header>
+  <nav class="tabs" role="tablist"><button role="tab" data-sort="last" aria-selected="true">最近遊んだ順</button><button role="tab" data-sort="name" aria-selected="false">名前順</button></nav>
+  <p id="homeMsg" role="status"></p>
+  <section id="grid" aria-label="ゲーム"></section>
+  <section id="empty" hidden>
+    <h2>まだゲームがありません</h2>
+    <p>自分のディスクから吸い出したISOを追加すると、ここに並びます。</p>
+    <p class="dim">吸い出しには <a href="ps2dump.zip">PS2吸い出し(Windows用)</a> が使えます。DVDは1本で4GBほどあるので、端末の空き容量を確認してください。</p>
+    <button id="btnHelp">ファイルを選べないとき</button>
+  </section>
 </main>
+
 <section id="play" hidden>
-  <canvas id="outputCanvas" width="640" height="480" tabindex="0"></canvas>
-  <div id="load"></div><div id="pad"></div>
-  <div id="bar"><button id="back">終わる</button><button id="sv">セーブ</button><button id="rec">記録</button><button id="cap">画面データ</button><button id="snd" hidden>🔇 音を出す</button><span id="fps"></span></div>
+  <div id="stage"><canvas id="outputCanvas" width="640" height="480" tabindex="0"></canvas></div>
+  <span id="fps" hidden></span>
+  <div id="loading"><div class="disc"></div><p id="loadText">読み込み中…</p><div id="failBar" hidden><button id="failLog">記録を見る</button><button id="failBack" class="pri">一覧に戻る</button></div></div>
+  <div id="pad" aria-hidden="true"></div>
+  <button id="wake" hidden>🔇 タップして音を出す</button>
 </section>
-<div id="toast" role="status" hidden></div>
-<section id="save" hidden><button id="svc">閉じる</button><div id="slots"></div><p class="dim">その瞬間の状態を丸ごと残します。ゲームの中のセーブも、この端末に残ります。</p></section>
-<section id="log" hidden><button id="cp">コピー</button> <button id="cl">閉じる</button><pre id="lt"></pre></section>
-<script>window.PSLog=function(m){(window.__l=window.__l||[]).push(String(m))}</script>
-<script src="../portable/shared.js"></script><script src="Play.js"></script><script src="app.js"></script>
-</body></html>
+
+<section id="editor" hidden>
+  <div class="edbar">
+    <span id="edName">ボタンをドラッグで移動、タップで選択</span>
+    <label id="edSizeWrap">大きさ <input type="range" id="edSize" min="50" max="200" step="5"></label>
+    <button id="edHide">隠す</button>
+    <button id="edReset">最初の配置に戻す</button>
+    <button id="edDone" class="pri">完了</button>
+  </div>
+</section>
+
+<section id="menu" class="full" hidden role="dialog" aria-modal="true" aria-label="ゲームメニュー">
+  <div class="menuGrid">
+    <div class="states"><h2>セーブ</h2><div id="slots"></div></div>
+    <div class="cmds">
+      <button id="mResume" class="pri">ゲームに戻る</button>
+      <button id="mFast">早送り: 切</button>
+      <button id="mSettings">設定</button>
+      <button id="mLayout">ボタンの配置を変える</button>
+      <button id="mReset">ゲームをリセット</button>
+      <button id="mLog">記録を見る</button>
+      <button id="mExit" class="warn">保存して終了</button>
+    </div>
+  </div>
+</section>
+
+<section id="settings" class="full" hidden role="dialog" aria-modal="true" aria-label="設定">
+  <div class="setTop"><h2 id="setTitle">設定</h2><button id="setClose">閉じる</button></div>
+  <label id="scopeRow" class="row" hidden><span>このゲームだけの設定にする<small>切ると、全ゲーム共通の設定に戻ります</small></span><input type="checkbox" id="scope" class="sw"></label>
+  <div class="setBody"><nav id="setTabs" role="tablist"></nav><div id="setPane"></div></div>
+</section>
+
+<div id="sheet" hidden role="dialog" aria-modal="true"><div class="card"></div></div>
+<section id="logbox" class="full" hidden><div class="setTop"><h2>記録</h2><span><button id="logCap">画面データを保存</button> <button id="logCopy">コピー</button> <button id="logClose">閉じる</button></span></div><pre id="logText"></pre></section>
+<div id="toast" role="status"></div>
+<input type="file" id="coverFile" accept="image/*" hidden>
+<input type="file" id="bkFile" accept="*/*" hidden>
+<script src="../portable/shared.js"></script>
+<script src="store.js"></script>
+<script src="Play.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
