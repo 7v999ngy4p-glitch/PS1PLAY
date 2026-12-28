@@ -1,6 +1,6 @@
 // PS2エミュレーターはマルチスレッドを使うため、ページに「分離」の設定(COOP/COEP)が要る。
 // GitHub Pagesでは設定できないので、ここで付け足す。
-const APP = 'ps2trial-app-v13';
+const APP = 'ps2trial-app-v14';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'engine.js', 'store.js', 'copy.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'gltest.js', 'tier2.js', 'audio.js', 'codes.json', 'Play.js', 'Play.wasm', 'test.elf', '../portable/shared.js'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((k) => Promise.all(k.filter((x) => x.startsWith('ps2trial-app-') && x !== APP).map((x) => caches.delete(x)))).then(() => self.clients.claim())));

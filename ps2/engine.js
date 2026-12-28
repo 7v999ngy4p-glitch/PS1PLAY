@@ -1,7 +1,7 @@
 // PS2ポータブルのエミュレーター部分(起動・音・セーブの出し入れ・記録)。画面は app.js
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '1', stage = '', shown = 0, lost = false, failed = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = [], hist = [], audio = null, gain = null, on = {};
+var $ = function(i){ return document.getElementById(i); }, VER = '2', stage = '', shown = 0, lost = false, failed = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = [], hist = [], audio = null, gain = null, on = {};
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add;
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });

@@ -12,13 +12,18 @@ function tx(mode, fn){
   });
 }
 function rng(p){ return IDBKeyRange.bound(p, p + '\uffff'); }
-function get(k){ return tx('readonly', function(s){ return s.get(k); }); }
-function put(k, v){ return tx('readwrite', function(s){ return s.put(v, k); }); }
+// 画像をBlobのまま保存できないブラウザがあり、そのときセーブ全体が失敗するので、中身だけにして保存する(読むときに戻す)
+var PICS = ['pic', 'cover', 'auto'];
+async function pack(v){ if (!v || typeof v !== 'object' || Array.isArray(v)) return v; var o = Object.assign({}, v); for (var i = 0; i < 3; i++) { var b = o[PICS[i]]; if (b instanceof Blob) o[PICS[i]] = {img:await b.arrayBuffer(), type:b.type}; } return o; }
+function unpack(v){ if (v && typeof v === 'object') PICS.forEach(function(k){ if (v[k] && v[k].img) v[k] = new Blob([v[k].img], {type:v[k].type}); }); return v; }
+function get(k){ return tx('readonly', function(s){ return s.get(k); }).then(unpack); }
+async function put(k, v){ v = await pack(v); return tx('readwrite', function(s){ return s.put(v, k); }); }
 function del(k){ return tx('readwrite', function(s){ return s.delete(k); }); }
 
 // ---------- ゲームの一覧 ----------
-function games(){ return tx('readonly', function(s){ return s.getAll(rng('game:')); }); }
-function patch(id, o){   // undefinedを渡した項目は消す
+function games(){ return tx('readonly', function(s){ return s.getAll(rng('game:')); }).then(function(a){ return a.map(unpack); }); }
+async function patch(id, o){   // undefinedを渡した項目は消す
+  o = await pack(o);
   return tx('readwrite', function(s){ var q = s.get('game:' + id); q.onsuccess = function(){ var g = q.result; if (!g) return; for (var k in o) { if (o[k] === undefined) delete g[k]; else g[k] = o[k]; } s.put(g, 'game:' + id); }; });
 }
 // ---------- ゲーム本体 ----------
@@ -38,7 +43,8 @@ async function gameFile(g){
   if (f.size !== g.size) throw new Error('ゲームのデータが欠けています。もう一度追加してください。'); return f;
 }
 async function remove(g){
-  await tx('readwrite', function(s){ if (g.title || g.cover || g.settings) s.put({title:g.title, cover:g.cover, settings:g.settings}, 'meta:' + g.id); s.delete('game:' + g.id); });
+  var m = await pack({title:g.title, cover:g.cover, settings:g.settings});
+  await tx('readwrite', function(s){ if (g.title || g.cover || g.settings) s.put(m, 'meta:' + g.id); s.delete('game:' + g.id); });
   if (g.file) try { await (await dir()).removeEntry(g.file); } catch(e) {}
 }
 // 途中で止まったコピーの残りを片付ける
@@ -83,8 +89,8 @@ async function list(gid){
   }
   return out.sort(function(a, b){ return b.t - a.t; });
 }
-function saveState(gid, slot, v, rotate){
-  var a = 'st:' + gid + ':', b = 'sm:' + gid + ':', m = {t:v.t, pic:v.pic};
+async function saveState(gid, slot, v, rotate){
+  v = await pack(v); var a = 'st:' + gid + ':', b = 'sm:' + gid + ':', m = {t:v.t, pic:v.pic};
   return tx('readwrite', function(s){
     if (!rotate) { s.put(v, a + slot); s.put(m, b + slot); return; }
     [[a, v], [b, m]].forEach(function(x){ var q = s.get(x[0] + slot); q.onsuccess = function(){ if (q.result) s.put(q.result, x[0] + 'prev'); else s.delete(x[0] + 'prev'); s.put(x[1], x[0] + slot); }; });
