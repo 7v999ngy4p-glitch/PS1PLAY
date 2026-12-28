@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <atomic>
 #include "PerfStats.h"
+#include "CodeProfile.h"
 #include <thread>
 #include <emscripten/bind.h>
 #include "Ps2VmJs.h"
@@ -181,6 +182,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE int captureState()
 extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMachine->GetGSHandler()->GetCapture().data(); }
 extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
 
+extern "C" EMSCRIPTEN_KEEPALIVE uint32* codeSeeds() { return CodeProfile::g_seeds; }
+extern "C" EMSCRIPTEN_KEEPALIVE void codeSeedsReady(uint32 count) { CodeProfile::g_seedCount = std::min<uint32>(count, CodeProfile::MAX); }
+extern "C" EMSCRIPTEN_KEEPALIVE const uint32* codeUsed() { return CodeProfile::g_used; }
+extern "C" EMSCRIPTEN_KEEPALIVE uint32 codeUsedCount() { return CodeProfile::g_usedCount; }
 extern "C" EMSCRIPTEN_KEEPALIVE const double* perfData() { return reinterpret_cast<const double*>(&PerfStats::g_data); }
 
 //1: working, 2: done, 3: failed

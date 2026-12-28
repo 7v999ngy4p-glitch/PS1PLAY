@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作6', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作7', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -103,7 +103,7 @@ function tick(){
   if (f && stage && !lost) { stage = ''; $('load').textContent = ''; }
   if (stage && Date.now() - t0 > 15000 && !/ERROR/.test(log.map(function(l){ return l.t; }).join())) $('load').textContent = stage + '…\n時間がかかっています。1分たっても変わらなければ、\n左上の「記録」を送ってください。';
   $('fps').textContent = fps.toFixed(0) + ' コマ/秒'; $('snd').hidden = !dead();
-  if (!testing && f) { cardWatch(); if (resume && Date.now() - t0 > 2000) { var k = resume; resume = null; stateLoad(k); } }
+  if (!testing && f) { codeWatch(); cardWatch(); if (resume && Date.now() - t0 > 2000) { var k = resume; resume = null; stateLoad(k); } }
 }
 $('snd').onclick = unlock;
 $('back').onclick = function(){ if (testing || confirm('終わりますか?\nセーブしていないところは消えます。')) location.reload(); };
@@ -129,6 +129,19 @@ async function cardWatch(){
     var l = cardFiles(), g = JSON.stringify(l); if (g !== cardLast) { cardLast = g; return; } if (g === cardSig) return; cardSig = g; // 書き終わって落ち着いてから
     l.forEach(function(f){ if (!f.dir) f.data = M.FS.readFile(CARD + 'mc0/' + f.p); }); await db('readwrite', function(s){ return s.put(l, 'card'); }); add('ゲーム内のセーブを端末に保存した'); toast('ゲーム内のセーブを保存しました');
   } catch(e) { cardSig = ''; add('ERROR メモリーカード ' + e.message); }
+}
+// 遊んだときに通った処理の場所を覚えておき、次はひまな時間に先に用意する(初めて通るときのカクつきを減らす)
+var codeSet = null, codeSaved = 0, codeTick = 0;
+// 確認済みのゲームは、場所の一覧(番地の数字だけ。ゲームの中身は入っていない)を最初から持っておく
+async function codeKnown(id, old){ try { var l = (await (await fetch('codes.json')).json())[id]; if (l) { var x = 0; old = Array.from(new Set(old.concat(l.map(function(d){ return x += d * 4; })))); } } catch(e) {} return old; }
+async function codeWatch(){
+  if (!M._codeUsed || codeTick < 0) return;
+  try {
+    if (!codeSet) { codeTick = -1; var id = gameId(), old = await db('readonly', function(s){ return s.get('code:' + id); }).catch(function(){}) || []; codeSaved = old.length; old = await codeKnown(id, old); codeSet = new Set(old); new Uint32Array(M.wasmMemory.buffer).set(old.slice(0, 16384), M._codeSeeds() >> 2); M._codeSeedsReady(Math.min(16384, old.length)); if (old.length) add('前に通った処理を先に用意: ' + old.length); codeTick = 0; return; }
+    if (++codeTick % 15) return;
+    var p = M._codeUsed() >> 2, n = M._codeUsedCount(), a = new Uint32Array(M.wasmMemory.buffer).slice(p, p + n); a.forEach(function(x){ if (codeSet.size < 16384) codeSet.add(x); });
+    if (codeSet.size === codeSaved) return; codeSaved = codeSet.size; await db('readwrite', function(s){ return s.put(Array.from(codeSet), 'code:' + gameId()); });
+  } catch(e) { codeTick = -1; add('ERROR 先回り ' + e.message); }
 }
 function toast(m){ var t = $('toast'); t.textContent = m; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(function(){ t.hidden = true; }, 2500); }
 async function runState(load){ M._stateRun(load); while (M._stateStatus() === 1) await new Promise(function(r){ setTimeout(r, 30); }); if (M._stateStatus() !== 2) throw new Error(load ? '読み込めませんでした' : '保存できませんでした'); }
@@ -164,8 +177,8 @@ $('sv').onclick = function(){ if (testing || !t0 || busy) return; drawSlots(); $
 // ---------- カクつきの内訳 ----------
 function perf(){
   if (!M || !M._perfData) return []; var h = new Float64Array(M.wasmMemory.buffer), p = M._perfData() >> 3, N = ['ゲーム計算', '周辺計算', '音', '描画待ち', '余り', 'ディスク待ち', '変換'], sec = Math.max(1, (Date.now() - t0) / 1000), out = [];
-  out.push('1秒あたり(ミリ秒): ' + N.map(function(n, i){ return n + ' ' + (h[p + i] / sec).toFixed(0); }).join(' / ') + ' / 変換した数 ' + h[p + 7] + ' / ディスク待ち ' + h[p + 8] + '回');
-  var c = h[p + 9]; out.push('カクついた回数: ' + c); for (var k = Math.max(0, c - 32); k < c; k++) { var q = p + 10 + (k % 32) * 11; out.push('  ' + h[q + 1].toFixed(0) + 'ms: ' + N.map(function(n, i){ return [n, h[q + 4 + i]]; }).filter(function(x){ return x[1] >= 2; }).map(function(x){ return x[0] + x[1].toFixed(0); }).join(' ') + (h[q + 2] ? ' (変換' + h[q + 2] + '個)' : '') + (h[q + 3] ? ' (ディスク' + h[q + 3] + '回)' : '')); }
+  out.push('1秒あたり(ミリ秒): ' + N.map(function(n, i){ return n + ' ' + (h[p + i] / sec).toFixed(0); }).join(' / ') + ' / 変換した数 ' + h[p + 7] + ' (先回り' + h[p + 10] + ' まとめ' + h[p + 9] + ') / ディスク待ち ' + h[p + 8] + '回');
+  var c = h[p + 11]; out.push('カクついた回数: ' + c); for (var k = Math.max(0, c - 32); k < c; k++) { var q = p + 12 + (k % 32) * 11; out.push('  ' + h[q + 1].toFixed(0) + 'ms: ' + N.map(function(n, i){ return [n, h[q + 4 + i]]; }).filter(function(x){ return x[1] >= 2; }).map(function(x){ return x[0] + x[1].toFixed(0); }).join(' ') + (h[q + 2] ? ' (変換' + h[q + 2] + '個)' : '') + (h[q + 3] ? ' (ディスク' + h[q + 3] + '回)' : '')); }
   return out;
 }
 

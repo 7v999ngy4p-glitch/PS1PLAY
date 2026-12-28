@@ -1,5 +1,5 @@
 diff --git a/Source/BasicBlock.cpp b/Source/BasicBlock.cpp
-index 4c460e6..7a9ddc4 100644
+index 4c460e6..558d947 100644
 --- a/Source/BasicBlock.cpp
 +++ b/Source/BasicBlock.cpp
 @@ -1,4 +1,5 @@
@@ -19,6 +19,383 @@ index 4c460e6..7a9ddc4 100644
  #ifndef AOT_USE_CACHE
  
  	Framework::CMemStream stream;
+@@ -97,6 +102,13 @@ void CBasicBlock::Compile()
+ 		CompileRange(jitter);
+ 		jitter->End();
+ 	}
++#ifdef __EMSCRIPTEN__
++	if(m_keepCode)
++	{
++		auto code = reinterpret_cast<const uint8*>(stream.GetBuffer());
++		m_code = std::make_shared<std::vector<uint8>>(code, code + stream.GetSize());
++	}
++#endif
+ 
+ 	m_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());
+ 
+@@ -330,6 +342,13 @@ void CBasicBlock::CompileEpilog(CMipsJitter* jitter, bool loopsOnItself)
+ 
+ void CBasicBlock::Execute()
+ {
++#ifdef __EMSCRIPTEN__
++	if(m_optimizedFunction != 0)
++	{
++		reinterpret_cast<void (*)(void*)>(m_optimizedFunction)(&m_context);
++		return;
++	}
++#endif
+ 	m_function(&m_context);
+ 
+ 	assert(m_context.m_State.nGPR[0].nV0 == 0);
+@@ -453,6 +472,9 @@ void CBasicBlock::CopyFunctionFrom(const std::shared_ptr<CBasicBlock>& other)
+ {
+ #ifndef AOT_USE_CACHE
+ 	m_function = other->m_function.CreateInstance();
++#ifdef __EMSCRIPTEN__
++	m_code = other->m_code;
++#endif
+ 	std::copy(std::begin(other->m_linkBlockTrampolineOffset), std::end(other->m_linkBlockTrampolineOffset), m_linkBlockTrampolineOffset);
+ #ifdef _DEBUG
+ 	std::copy(std::begin(other->m_linkBlock), std::end(other->m_linkBlock), m_linkBlock);
+diff --git a/Source/BasicBlock.h b/Source/BasicBlock.h
+index 56ef0ad..1960124 100644
+--- a/Source/BasicBlock.h
++++ b/Source/BasicBlock.h
+@@ -1,138 +1,159 @@
+-#pragma once
+-
+-#include "MIPS.h"
+-#include "MemoryFunction.h"
+-#ifdef AOT_BUILD_CACHE
+-#include "StdStream.h"
+-#include <mutex>
+-#endif
+-
+-enum BLOCK_CATEGORY : uint32
+-{
+-	BLOCK_CATEGORY_UNKNOWN = 0,
+-	BLOCK_CATEGORY_PS2_EE = 0x65650000,
+-	BLOCK_CATEGORY_PS2_IOP = 0x696F7000,
+-	BLOCK_CATEGORY_PS2_VU = 0x76750000,
+-	BLOCK_CATEGORY_PSP = 0x50535000,
+-};
+-
+-#pragma pack(push, 1)
+-struct AOT_BLOCK_KEY
+-{
+-	BLOCK_CATEGORY category;
+-	uint128 hash;
+-	uint32 size;
+-
+-	bool operator<(const AOT_BLOCK_KEY& k2) const
+-	{
+-		const auto& k1 = (*this);
+-		return std::tie(k1.category, k1.hash, k1.size) <
+-		       std::tie(k2.category, k2.hash, k2.size);
+-	}
+-};
+-#pragma pack(pop)
+-static_assert(sizeof(AOT_BLOCK_KEY) == 0x18, "AOT_BLOCK_KEY must be 24 bytes long.");
+-
+-namespace Jitter
+-{
+-	class CJitter;
+-};
+-
+-extern "C"
+-{
+-	void EmptyBlockHandler(CMIPS*);
+-	void NextBlockTrampoline(CMIPS*);
+-	void BranchBlockTrampoline(CMIPS*);
+-}
+-
+-enum LINK_SLOT
+-{
+-	LINK_SLOT_NEXT,
+-	LINK_SLOT_BRANCH,
+-	LINK_SLOT_MAX,
+-};
+-
+-//Block outgoing link
+-struct BLOCK_OUT_LINK
+-{
+-	LINK_SLOT slot;    //slot used in the source block
+-	uint32 srcAddress; //address of source block
+-	bool live;         //live if linked to another block, otherwise, link is pending
+-};
+-
+-//Block outgoing links map (key: target link address, value: struct describing link status)
+-typedef std::multimap<uint32, BLOCK_OUT_LINK> BlockOutLinkMap;
+-
+-//When block linking is used, each basic block will maintain pointers
+-//to their outgoing link definitions inside the map
+-typedef BlockOutLinkMap::iterator BlockOutLinkPointer;
+-
+-class CBasicBlock : public std::enable_shared_from_this<CBasicBlock>
+-{
+-public:
+-	CBasicBlock(CMIPS&, uint32 = MIPS_INVALID_PC, uint32 = MIPS_INVALID_PC, BLOCK_CATEGORY = BLOCK_CATEGORY_UNKNOWN);
+-	virtual ~CBasicBlock() = default;
+-	void Execute();
+-	void Compile();
+-	virtual void CompileRange(CMipsJitter*);
+-
+-	void AddBlockCompileHints(uint32);
+-
+-	uint32 GetBeginAddress() const;
+-	uint32 GetEndAddress() const;
+-	bool IsCompiled() const;
+-	bool IsEmpty() const;
+-
+-	uint32 GetRecycleCount() const;
+-	void SetRecycleCount(uint32);
+-
+-	bool HasLinkSlot(LINK_SLOT) const;
+-	BlockOutLinkPointer GetOutLink(LINK_SLOT) const;
+-	void SetOutLink(LINK_SLOT, BlockOutLinkPointer);
+-
+-	void LinkBlock(LINK_SLOT, CBasicBlock*);
+-	void UnlinkBlock(LINK_SLOT);
+-
+-#ifdef AOT_BUILD_CACHE
+-	static void SetAotBlockOutputStream(Framework::CStdStream*);
+-#endif
+-
+-	void CopyFunctionFrom(const std::shared_ptr<CBasicBlock>& basicBlock);
+-
+-protected:
+-	uint32 m_begin;
+-	uint32 m_end;
+-	BLOCK_CATEGORY m_category;
+-	CMIPS& m_context;
+-
+-	uint32 m_blockCompileHints = 0;
+-
+-	virtual void CompileProlog(CMipsJitter*);
+-	virtual void CompileEpilog(CMipsJitter*, bool);
+-
+-private:
+-	void HandleExternalFunctionReference(uintptr_t, uint32, Jitter::CCodeGen::SYMBOL_REF_TYPE);
+-
+-#ifdef DEBUGGER_INCLUDED
+-	bool HasBreakpoint() const;
+-	static uint32 BreakpointFilter(CMIPS*);
+-	static void BreakpointHandler(CMIPS*);
+-#endif
+-
+-#ifdef AOT_BUILD_CACHE
+-	static Framework::CStdStream* m_aotBlockOutputStream;
+-	static std::mutex m_aotBlockOutputStreamMutex;
+-#endif
+-
+-#ifndef AOT_USE_CACHE
+-	CMemoryFunction m_function;
+-#else
+-	void (*m_function)(void*);
+-#endif
+-	uint32 m_recycleCount = 0;
+-	BlockOutLinkPointer m_outLinks[LINK_SLOT_MAX];
+-	uint32 m_linkBlockTrampolineOffset[LINK_SLOT_MAX];
+-#ifdef _DEBUG
+-	CBasicBlock* m_linkBlock[LINK_SLOT_MAX];
+-#endif
+-};
++#pragma once
++
++#include "MIPS.h"
++#include "MemoryFunction.h"
++#ifdef __EMSCRIPTEN__
++#include <memory>
++#include <vector>
++#endif
++#ifdef AOT_BUILD_CACHE
++#include "StdStream.h"
++#include <mutex>
++#endif
++
++enum BLOCK_CATEGORY : uint32
++{
++	BLOCK_CATEGORY_UNKNOWN = 0,
++	BLOCK_CATEGORY_PS2_EE = 0x65650000,
++	BLOCK_CATEGORY_PS2_IOP = 0x696F7000,
++	BLOCK_CATEGORY_PS2_VU = 0x76750000,
++	BLOCK_CATEGORY_PSP = 0x50535000,
++};
++
++#pragma pack(push, 1)
++struct AOT_BLOCK_KEY
++{
++	BLOCK_CATEGORY category;
++	uint128 hash;
++	uint32 size;
++
++	bool operator<(const AOT_BLOCK_KEY& k2) const
++	{
++		const auto& k1 = (*this);
++		return std::tie(k1.category, k1.hash, k1.size) <
++		       std::tie(k2.category, k2.hash, k2.size);
++	}
++};
++#pragma pack(pop)
++static_assert(sizeof(AOT_BLOCK_KEY) == 0x18, "AOT_BLOCK_KEY must be 24 bytes long.");
++
++namespace Jitter
++{
++	class CJitter;
++};
++
++extern "C"
++{
++	void EmptyBlockHandler(CMIPS*);
++	void NextBlockTrampoline(CMIPS*);
++	void BranchBlockTrampoline(CMIPS*);
++}
++
++enum LINK_SLOT
++{
++	LINK_SLOT_NEXT,
++	LINK_SLOT_BRANCH,
++	LINK_SLOT_MAX,
++};
++
++//Block outgoing link
++struct BLOCK_OUT_LINK
++{
++	LINK_SLOT slot;    //slot used in the source block
++	uint32 srcAddress; //address of source block
++	bool live;         //live if linked to another block, otherwise, link is pending
++};
++
++//Block outgoing links map (key: target link address, value: struct describing link status)
++typedef std::multimap<uint32, BLOCK_OUT_LINK> BlockOutLinkMap;
++
++//When block linking is used, each basic block will maintain pointers
++//to their outgoing link definitions inside the map
++typedef BlockOutLinkMap::iterator BlockOutLinkPointer;
++
++class CBasicBlock : public std::enable_shared_from_this<CBasicBlock>
++{
++public:
++	CBasicBlock(CMIPS&, uint32 = MIPS_INVALID_PC, uint32 = MIPS_INVALID_PC, BLOCK_CATEGORY = BLOCK_CATEGORY_UNKNOWN);
++	virtual ~CBasicBlock() = default;
++	void Execute();
++#ifdef __EMSCRIPTEN__
++	//Second compilation stage (see ui_js/Tier2.h): once a block has run often enough, it's replaced by a function
++	//covering it and the blocks around it
++	typedef std::shared_ptr<const std::vector<uint8>> CodePtr;
++	bool HasFunction() const { return !m_function.IsEmpty(); }
++	void KeepCode() { m_keepCode = true; }
++	const CodePtr& GetCode() const { return m_code; }
++	void SetOptimizedFunction(uint32 function) { m_optimizedFunction = function; m_hotness = 0; }
++	uint32 GetOptimizedFunction() const { return m_optimizedFunction; }
++	uint32 m_hotness = 0;
++	bool m_queued = false;
++#endif
++	void Compile();
++	virtual void CompileRange(CMipsJitter*);
++
++	void AddBlockCompileHints(uint32);
++
++	uint32 GetBeginAddress() const;
++	uint32 GetEndAddress() const;
++	bool IsCompiled() const;
++	bool IsEmpty() const;
++
++	uint32 GetRecycleCount() const;
++	void SetRecycleCount(uint32);
++
++	bool HasLinkSlot(LINK_SLOT) const;
++	BlockOutLinkPointer GetOutLink(LINK_SLOT) const;
++	void SetOutLink(LINK_SLOT, BlockOutLinkPointer);
++
++	void LinkBlock(LINK_SLOT, CBasicBlock*);
++	void UnlinkBlock(LINK_SLOT);
++
++#ifdef AOT_BUILD_CACHE
++	static void SetAotBlockOutputStream(Framework::CStdStream*);
++#endif
++
++	void CopyFunctionFrom(const std::shared_ptr<CBasicBlock>& basicBlock);
++
++protected:
++	uint32 m_begin;
++	uint32 m_end;
++	BLOCK_CATEGORY m_category;
++	CMIPS& m_context;
++
++	uint32 m_blockCompileHints = 0;
++
++	virtual void CompileProlog(CMipsJitter*);
++	virtual void CompileEpilog(CMipsJitter*, bool);
++
++private:
++	void HandleExternalFunctionReference(uintptr_t, uint32, Jitter::CCodeGen::SYMBOL_REF_TYPE);
++
++#ifdef DEBUGGER_INCLUDED
++	bool HasBreakpoint() const;
++	static uint32 BreakpointFilter(CMIPS*);
++	static void BreakpointHandler(CMIPS*);
++#endif
++
++#ifdef AOT_BUILD_CACHE
++	static Framework::CStdStream* m_aotBlockOutputStream;
++	static std::mutex m_aotBlockOutputStreamMutex;
++#endif
++
++#ifndef AOT_USE_CACHE
++	CMemoryFunction m_function;
++#ifdef __EMSCRIPTEN__
++	uint32 m_optimizedFunction = 0;
++	bool m_keepCode = false;
++	CodePtr m_code;
++#endif
++#else
++	void (*m_function)(void*);
++#endif
++	uint32 m_recycleCount = 0;
++	BlockOutLinkPointer m_outLinks[LINK_SLOT_MAX];
++	uint32 m_linkBlockTrampolineOffset[LINK_SLOT_MAX];
++#ifdef _DEBUG
++	CBasicBlock* m_linkBlock[LINK_SLOT_MAX];
++#endif
++};
+diff --git a/Source/CMakeLists.txt b/Source/CMakeLists.txt
+index 0eb6a2e..6600a5e 100644
+--- a/Source/CMakeLists.txt
++++ b/Source/CMakeLists.txt
+@@ -143,6 +143,7 @@ endif()
+ 
+ set(COMMON_SRC_FILES
+ 	BasicBlock.cpp
++	Tier2.cpp
+ 	BasicBlock.h
+ 	BiosDebugInfoProvider.h
+ 	BlockLookupOneWay.h
+diff --git a/Source/CodeProfile.h b/Source/CodeProfile.h
+new file mode 100644
+index 0000000..0efed60
+--- /dev/null
++++ b/Source/CodeProfile.h
+@@ -0,0 +1,19 @@
++#pragma once
++#include <atomic>
++#include "Types.h"
++//Places that ran in the main program, read and provided by the web page (see ui_js/Main.cpp)
++namespace CodeProfile
++{
++	enum { MAX = 0x4000 };
++	inline uint32 g_seeds[MAX] = {};
++	inline std::atomic<uint32> g_seedCount = 0;
++	inline uint32 g_used[MAX] = {};
++	inline std::atomic<uint32> g_usedCount = 0;
++	inline void Add(uint32 address)
++	{
++		uint32 index = g_usedCount;
++		if(index >= MAX) return;
++		g_used[index] = address;
++		g_usedCount = index + 1;
++	}
++}
 diff --git a/Source/FrameLimiter.cpp b/Source/FrameLimiter.cpp
 index 0d050fa..0622157 100644
 --- a/Source/FrameLimiter.cpp
@@ -39,6 +416,372 @@ index 0d050fa..0622157 100644
  			currentTime = std::chrono::high_resolution_clock::now();
  		}
  #else
+diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
+index 2fb630f..eaf3a60 100644
+--- a/Source/GenericMipsExecutor.h
++++ b/Source/GenericMipsExecutor.h
+@@ -7,6 +7,12 @@
+ #include "BlockLookupOneWay.h"
+ #include "BlockLookupTwoWay.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include <deque>
++#include "Tier2.h"
++#include "CodeProfile.h"
++#endif
++
+ FRAMEWORK_MAYBE_UNUSED
+ static bool RangesOverlap(uint32 x1, uint32 x2, uint32 y1, uint32 y2)
+ {
+@@ -67,6 +73,21 @@ public:
+ 		{
+ 			uint32 address = m_context.m_State.nPC & m_addressMask;
+ 			auto block = m_blockLookup.FindBlockAt(address);
++#ifdef __EMSCRIPTEN__
++			if(m_optimize && (block->GetOptimizedFunction() == 0))
++			{
++				int32 quota = m_context.m_State.cycleQuota;
++				block->Execute();
++				//Blocks looping on themselves do a lot of work in a single call
++				block->m_hotness += 1 + (static_cast<uint32>(quota - m_context.m_State.cycleQuota) >> 6);
++				if((block->m_hotness >= OPTIMIZE_THRESHOLD) && !block->m_queued)
++				{
++					block->m_queued = true;
++					m_hotQueue.push_back(block->GetBeginAddress());
++				}
++				continue;
++			}
++#endif
+ 			block->Execute();
+ 		}
+ 		m_context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;
+@@ -86,8 +107,82 @@ public:
+ 		return m_blockLookup.FindBlockAt(address);
+ 	}
+ 
++#ifdef __EMSCRIPTEN__
++	//Called once per frame, the actual work is done by another thread
++	void UpdateOptimizer() override
++	{
++		if(m_optimizing) FinishRegion();
++		while(!m_optimizing && !m_hotQueue.empty())
++		{
++			uint32 address = m_hotQueue.front();
++			m_hotQueue.pop_front();
++			if(!HasBlockAt(address)) continue;
++			auto block = FindBlockStartingAt(address);
++			if((block->GetOptimizedFunction() != 0) || !block->GetCode()) continue;
++			SubmitRegion(block);
++		}
++	}
++
++	//Compiles some of the code that is likely to run soon. Returns false if there's nothing to do.
++	bool CompileAhead(uint32 rangeBegin, uint32 rangeEnd) override
++	{
++		if(m_aheadCount >= AHEAD_TOTAL) return false;
++		rangeEnd = std::min(rangeEnd, m_maxAddress);
++		m_codeLimit = rangeEnd;
++		while(1)
++		{
++			uint32 address = 0;
++			if(m_seedIndex < CodeProfile::g_seedCount)
++			{
++				//Places known to be used from the last time this was played
++				address = CodeProfile::g_seeds[m_seedIndex++];
++			}
++			else if(!m_nearQueue.empty())
++			{
++				//Right next to something that did run
++				address = m_nearQueue.front();
++				m_nearQueue.pop_front();
++			}
++			else if(!m_aheadQueue.empty())
++			{
++				address = m_aheadQueue.front();
++				m_aheadQueue.pop_front();
++			}
++			else
++			{
++				if(m_lastCodeAddress <= m_scannedCodeAddress) return false;
++				m_compilingAhead = true;
++				FindCodePointers(rangeBegin, rangeEnd);
++				m_compilingAhead = false;
++				continue;
++			}
++			//Only code that came with the executable, other places could still be waiting for theirs
++			if((address < rangeBegin) || (address >= rangeEnd) || (address & 3) || HasBlockAt(address)) continue;
++			if(!LooksLikeCode(address)) continue;
++			m_aheadCount++;
++			m_compilingAhead = true;
++			PartitionFunction(address);
++			m_compilingAhead = false;
++			return true;
++		}
++	}
++
++#endif
++
+ 	void Reset() override
+ 	{
++#ifdef __EMSCRIPTEN__
++		for(auto& region : m_regions) Tier2::DeleteFunction(region.function);
++		m_regions.clear();
++		m_hotQueue.clear();
++		m_regionValid = false;
++		m_aheadQueue.clear();
++		m_nearQueue.clear();
++		m_aheadCount = 0;
++		m_seedIndex = 0;
++		m_lastCodeAddress = 0;
++		m_scannedCodeAddress = 0;
++#endif
+ 		m_blockLookup.Clear();
+ 		m_blocks.clear();
+ 		m_blockOutLinks.clear();
+@@ -127,6 +222,192 @@ public:
+ protected:
+ 	typedef std::unordered_set<BasicBlockPtr> BlockStore;
+ 
++#ifdef __EMSCRIPTEN__
++	enum
++	{
++		OPTIMIZE_THRESHOLD = 4000,
++		REGION_MAX_BLOCKS = 48,
++		REGION_MAX_SPAN = 0x4000,
++		REGION_MAX_CODE = 0x18000,
++		AHEAD_MAX = 20000,
++		AHEAD_TOTAL = 8000,
++	};
++
++	struct REGION
++	{
++		uint32 function = 0;
++		uint32 begin = 0;
++		uint32 end = 0;
++		std::vector<CBasicBlock*> blocks;
++	};
++
++	uint32 GetBranchTarget(uint32 begin, uint32 end) const
++	{
++		if(end < (begin + 4)) return MIPS_INVALID_PC;
++		uint32 address = end - 4;
++		uint32 opcode = m_context.m_pMemoryMap->GetInstruction(address);
++		if(m_context.m_pArch->IsInstructionBranch(&m_context, address, opcode) != MIPS_BRANCH_NORMAL) return MIPS_INVALID_PC;
++		uint32 target = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, address, opcode);
++		return (target == MIPS_INVALID_PC) ? target : (target & m_addressMask);
++	}
++
++	//Gathers the blocks used along with this one, to be compiled as a single function
++	void SubmitRegion(CBasicBlock* hotBlock)
++	{
++		std::vector<CBasicBlock*> blocks = {hotBlock};
++		std::set<uint32> visited = {hotBlock->GetBeginAddress()};
++		uint32 minAddress = hotBlock->GetBeginAddress(), maxAddress = minAddress;
++		size_t codeSize = hotBlock->GetCode()->size();
++		for(size_t i = 0; i < blocks.size(); i++)
++		{
++			uint32 successors[2] = {(blocks[i]->GetEndAddress() + 4) & m_addressMask, GetBranchTarget(blocks[i]->GetBeginAddress(), blocks[i]->GetEndAddress())};
++			for(uint32 address : successors)
++			{
++				if((address == MIPS_INVALID_PC) || (blocks.size() >= REGION_MAX_BLOCKS) || (codeSize >= REGION_MAX_CODE) || !visited.insert(address).second) continue;
++				if((std::max(maxAddress, address) - std::min(minAddress, address)) > REGION_MAX_SPAN) continue;
++				auto block = m_blockLookup.FindBlockAt(address);
++				if(block->IsEmpty() || !block->GetCode()) continue;
++				if((block->m_hotness < (OPTIMIZE_THRESHOLD / 64)) && (block->GetOptimizedFunction() == 0)) continue;
++				blocks.push_back(block);
++				codeSize += block->GetCode()->size();
++				minAddress = std::min(minAddress, address);
++				maxAddress = std::max(maxAddress, address);
++			}
++		}
++		m_region = REGION();
++		m_region.begin = ~0U;
++		m_region.blocks = std::move(blocks);
++		std::vector<Tier2::BLOCK> code;
++		for(auto block : m_region.blocks)
++		{
++			m_region.begin = std::min(m_region.begin, block->GetBeginAddress());
++			m_region.end = std::max(m_region.end, block->GetEndAddress());
++			code.push_back({block->GetBeginAddress(), block->GetCode()});
++		}
++		m_optimizing = true;
++		m_regionValid = true;
++		Tier2::Submit(std::move(code), m_addressMask);
++	}
++
++	void FinishRegion()
++	{
++		uint32 function = 0;
++		if(!Tier2::Poll(m_regionValid, function)) return;
++		m_optimizing = false;
++		if(!m_regionValid || (function == 0)) return;
++		auto blocks = std::move(m_region.blocks);
++		m_region.function = function;
++		m_region.blocks.clear();
++		for(size_t i = 0; i < blocks.size(); i++)
++		{
++			//The first one always gets the new function, others keep the one they already have
++			if((i == 0) || (blocks[i]->GetOptimizedFunction() == 0))
++			{
++				blocks[i]->SetOptimizedFunction(function);
++				m_region.blocks.push_back(blocks[i]);
++			}
++		}
++		m_regions.push_back(std::move(m_region));
++	}
++
++	//Looks for tables of addresses (jump tables, virtual functions, script commands) in the data that follows the code
++	void FindCodePointers(uint32 rangeBegin, uint32 rangeEnd)
++	{
++		uint32 codeEnd = m_lastCodeAddress;
++		m_scannedCodeAddress = codeEnd + 0x10000;
++		uint32 runStart = 0, runLength = 0;
++		auto isStackAlloc = [&](uint32 address) { return (m_context.m_pMemoryMap->GetInstruction(address) & 0xFFFF8000) == 0x27BD8000; };
++		for(uint32 address = codeEnd & ~3; address < rangeEnd; address += 4)
++		{
++			uint32 value = m_context.m_pMemoryMap->GetInstruction(address);
++			bool isPointer = ((value & 3) == 0) && (value >= rangeBegin) && (value <= codeEnd);
++			if(isPointer)
++			{
++				if(runLength++ == 0) runStart = address;
++				if(isStackAlloc(value)) QueueAhead(value);
++			}
++			if(!isPointer || ((address + 4) >= rangeEnd))
++			{
++				if(runLength >= 4)
++				{
++					for(uint32 i = 0; i < runLength; i++) QueueAhead(m_context.m_pMemoryMap->GetInstruction(runStart + (i * 4)));
++				}
++				runLength = 0;
++			}
++		}
++	}
++
++	//Places found by guessing might not be code at all
++	bool LooksLikeCode(uint32 start)
++	{
++		if(m_context.m_pMemoryMap->GetInstruction(start) == 0) return false;
++		uint32 end = start + 0x800;
++		for(uint32 address = start; address < end; address += 4)
++		{
++			if((address + 4) >= m_codeLimit) return false;
++			uint32 opcode = m_context.m_pMemoryMap->GetInstruction(address);
++			char mnemonic[256];
++			mnemonic[0] = 0;
++			m_context.m_pArch->GetInstructionMnemonic(&m_context, address, opcode, mnemonic, sizeof(mnemonic));
++			if((mnemonic[0] == 0) || (mnemonic[0] == '?')) return false;
++			auto branchType = m_context.m_pArch->IsInstructionBranch(&m_context, address, opcode);
++			if(branchType == MIPS_BRANCH_NODELAY) return true;
++			if(branchType == MIPS_BRANCH_NORMAL)
++			{
++				uint32 target = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, address, opcode);
++				if((target != MIPS_INVALID_PC) && ((target & m_addressMask) >= m_codeLimit)) return false;
++				if(end == (start + 0x800)) end = address + 8; //Check the delay slot too
++			}
++		}
++		return end != (start + 0x800);
++	}
++
++	void QueueAhead(uint32 address)
++	{
++		auto& queue = m_compilingAhead ? m_aheadQueue : m_nearQueue;
++		if((queue.size() < AHEAD_MAX) && !HasBlockAt(address)) queue.push_back(address);
++	}
++
++	void ClearRegionsInRange(uint32 start, uint32 end)
++	{
++		if(m_optimizing && RangesOverlap(m_region.begin, m_region.end, start, end)) m_regionValid = false;
++		m_seedIndex = 0;
++		for(size_t i = 0; i < m_regions.size();)
++		{
++			auto& region = m_regions[i];
++			if(!RangesOverlap(region.begin, region.end, start, end))
++			{
++				i++;
++				continue;
++			}
++			for(auto block : region.blocks)
++			{
++				if(block->GetOptimizedFunction() != region.function) continue;
++				block->SetOptimizedFunction(0);
++				block->m_queued = false;
++			}
++			Tier2::DeleteFunction(region.function);
++			std::swap(region, m_regions.back());
++			m_regions.pop_back();
++		}
++	}
++
++	std::vector<REGION> m_regions;
++	std::deque<uint32> m_hotQueue;
++	REGION m_region; //being worked on by the other thread
++	bool m_optimizing = false;
++	bool m_regionValid = false;
++	std::deque<uint32> m_aheadQueue;
++	std::deque<uint32> m_nearQueue;
++	bool m_optimize = false;
++	uint32 m_aheadCount = 0;
++	uint32 m_seedIndex = 0;
++	uint32 m_lastCodeAddress = 0; //furthest place in the executable that really ran
++	uint32 m_scannedCodeAddress = 0;
++	bool m_compilingAhead = false;
++	uint32 m_codeLimit = 0;
++#endif
++
+ 	bool HasBlockAt(uint32 address) const
+ 	{
+ 		auto block = m_blockLookup.FindBlockAt(address);
+@@ -137,7 +418,19 @@ protected:
+ 	{
+ 		assert(!HasBlockAt(start));
+ 		auto block = BlockFactory(m_context, start, end);
++#ifdef __EMSCRIPTEN__
++		if(!block->HasFunction())
++		{
++			if(m_compilingAhead) return;
++			throw std::runtime_error("Failed to compile block.");
++		}
++#endif
+ 		ResetBlockOutLinks(block.get());
++#ifdef __EMSCRIPTEN__
++		//Might be coming from a cache
++		block->m_hotness = 0;
++		block->m_queued = false;
++#endif
+ 		m_blockLookup.AddBlock(block.get());
+ 		m_blocks.insert(std::move(block));
+ 	}
+@@ -245,6 +538,20 @@ protected:
+ 		assert(endAddress <= m_maxAddress);
+ 		CreateBlock(startAddress, endAddress);
+ 		auto block = FindBlockStartingAt(startAddress);
++#ifdef __EMSCRIPTEN__
++		if(m_optimize)
++		{
++			if(branchAddress != MIPS_INVALID_PC) QueueAhead(branchAddress & m_addressMask);
++			QueueAhead((endAddress + 4) & m_addressMask);
++			if(!m_compilingAhead)
++			{
++				CodeProfile::Add(startAddress);
++				if(startAddress < m_codeLimit) m_lastCodeAddress = std::max(m_lastCodeAddress, startAddress);
++			}
++		}
++		//Links aren't used
++		return;
++#endif
+ 		if(block->GetRecycleCount() < RECYCLE_NOLINK_THRESHOLD)
+ 		{
+ 			SetupBlockLinks(startAddress, endAddress, branchAddress);
+@@ -277,6 +584,9 @@ protected:
+ 		uint32 scanStart = static_cast<uint32>(std::max<int64>(0, static_cast<uint64>(start) - MAX_BLOCK_SIZE));
+ 		uint32 scanEnd = end;
+ 		assert(scanEnd > scanStart);
++#ifdef __EMSCRIPTEN__
++		ClearRegionsInRange(start, end);
++#endif
+ 
+ 		std::set<CBasicBlock*> clearedBlocks;
+ 		for(uint32 address = scanStart; address < scanEnd; address += instructionSize)
 diff --git a/Source/Js_DiscImageDeviceStream.cpp b/Source/Js_DiscImageDeviceStream.cpp
 index 71d6051..9db9b0a 100644
 --- a/Source/Js_DiscImageDeviceStream.cpp
@@ -258,11 +1001,56 @@ index 0702672..00aca04 100644
 +	uint64 m_size = 0;
 +	uint64 m_lastChunk = ~0ULL;
  };
+diff --git a/Source/MipsExecutor.h b/Source/MipsExecutor.h
+index 2347e7c..845f6ab 100644
+--- a/Source/MipsExecutor.h
++++ b/Source/MipsExecutor.h
+@@ -1,18 +1,22 @@
+-#pragma once
+-
+-#include "Types.h"
+-
+-class CMipsExecutor
+-{
+-public:
+-	virtual ~CMipsExecutor() = default;
+-	virtual void Reset() = 0;
+-	virtual int Execute(int) = 0;
+-	virtual void ClearActiveBlocksInRange(uint32 start, uint32 end, bool executing) = 0;
+-
+-#ifdef DEBUGGER_INCLUDED
+-	virtual bool MustBreak() const = 0;
+-	virtual void DisableBreakpointsOnce() = 0;
+-	virtual bool FilterBreakpoint() = 0;
+-#endif
+-};
++#pragma once
++
++#include "Types.h"
++
++class CMipsExecutor
++{
++public:
++	virtual ~CMipsExecutor() = default;
++	virtual void Reset() = 0;
++	virtual int Execute(int) = 0;
++	virtual void ClearActiveBlocksInRange(uint32 start, uint32 end, bool executing) = 0;
++#ifdef __EMSCRIPTEN__
++	virtual void UpdateOptimizer() {}
++	virtual bool CompileAhead(uint32 rangeBegin, uint32 rangeEnd) { return false; }
++#endif
++
++#ifdef DEBUGGER_INCLUDED
++	virtual bool MustBreak() const = 0;
++	virtual void DisableBreakpointsOnce() = 0;
++	virtual bool FilterBreakpoint() = 0;
++#endif
++};
 diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
-index 5c8ded9..c2706a6 100644
+index 5c8ded9..4ce4a91 100644
 --- a/Source/PS2VM.cpp
 +++ b/Source/PS2VM.cpp
-@@ -1,1015 +1,1030 @@
+@@ -1,1015 +1,1050 @@
 -#include <cstdio>
 -#include <exception>
 -#include <memory>
@@ -2190,6 +2978,10 @@ index 5c8ded9..c2706a6 100644
 +#endif
 +	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->AddExceptionHandler();
 +	m_frameLimiter.BeginFrame();
++#ifdef __EMSCRIPTEN__
++	uint32 perfCounter = 0;
++	double frameStart = emscripten_get_now();
++#endif
 +	while(1)
 +	{
 +		while(m_mailBox.IsPending())
@@ -2262,12 +3054,27 @@ index 5c8ded9..c2706a6 100644
 +						{
 +							m_ee->m_gs->ResetVBlank();
 +						}
++#ifdef __EMSCRIPTEN__
++						//Use the time left in this frame to prepare code that will likely be needed later
++						{
++							PERF_SCOPE(LIMITER);
++							m_ee->m_EE.m_executor->UpdateOptimizer();
++							auto range = m_ee->m_os->GetExecutableRange();
++							double deadline = frameStart + 11;
++							while(emscripten_get_now() < deadline)
++							{
++								if(!m_ee->m_EE.m_executor->CompileAhead(range.first, range.second)) break;
++								PerfStats::g_data.aheadCount += 1;
++							}
++						}
++#endif
 +						{
 +							PERF_SCOPE(LIMITER);
 +							m_frameLimiter.EndFrame();
 +						}
 +#ifdef __EMSCRIPTEN__
 +						PerfStats::EndFrame();
++						frameStart = emscripten_get_now();
 +#endif
 +						m_frameLimiter.BeginFrame();
 +					}
@@ -2277,11 +3084,12 @@ index 5c8ded9..c2706a6 100644
 +				m_iopExecutionTicks += m_iopTickStep;
 +
 +				{
-+					PERF_SCOPE(EE);
 +					UpdateEe();
 +				}
 +				{
-+					PERF_SCOPE(IOP);
++#ifdef __EMSCRIPTEN__
++					PerfStats::SAMPLED_SCOPE perfScope(PerfStats::IOP, perfCounter++);
++#endif
 +					UpdateIop();
 +				}
 +			}
@@ -2308,6 +3116,278 @@ index 5c8ded9..c2706a6 100644
 +	Framework::CJavaVM::DetachCurrentThread();
 +#endif
 +}
+diff --git a/Source/PerfStats.h b/Source/PerfStats.h
+new file mode 100644
+index 0000000..59fde40
+--- /dev/null
++++ b/Source/PerfStats.h
+@@ -0,0 +1,68 @@
++#pragma once
++//Lightweight timing counters read by the web page (see ui_js/Main.cpp)
++#ifdef __EMSCRIPTEN__
++#include <atomic>
++#include <emscripten.h>
++#include "Types.h"
++namespace PerfStats
++{
++	enum ITEM { EE, IOP, SPU, GSWAIT, LIMITER, DISC, COMPILE, ITEM_COUNT };
++	struct DATA
++	{
++		double time[ITEM_COUNT];  //ms, total since start
++		double compileCount;
++		double discMisses;
++		double optimizeCount;
++		double aheadCount;
++		double slowCount;         //index of the next slot
++		double slow[32][ITEM_COUNT + 4]; //when, length, blocks compiled, disc misses, time per item
++	};
++	inline DATA g_data = {};
++	struct SCOPE
++	{
++		SCOPE(ITEM item) : item(item), start(emscripten_get_now()) {}
++		~SCOPE() { g_data.time[item] += emscripten_get_now() - start; }
++		ITEM item;
++		double start;
++	};
++	//Same thing, but only measures one time out of 16 for things that happen very often
++	struct SAMPLED_SCOPE
++	{
++		SAMPLED_SCOPE(ITEM item, uint32 counter) : item(item), start((counter & 15) ? 0 : emscripten_get_now()) {}
++		~SAMPLED_SCOPE() { if(start != 0) g_data.time[item] += (emscripten_get_now() - start) * 16; }
++		ITEM item;
++		double start;
++	};
++	inline void EndFrame()
++	{
++		static double lastTime = 0;
++		static DATA last = {};
++		double now = emscripten_get_now();
++		double length = now - lastTime;
++		if(lastTime != 0)
++		{
++			//Whatever isn't something else is the main program
++			double others = 0;
++			for(int i : {IOP, SPU, GSWAIT, LIMITER}) others += g_data.time[i] - last.time[i];
++			if(length > others) g_data.time[EE] += length - others;
++		}
++		if((lastTime != 0) && (length > 34) && (length < 5000))
++		{
++			auto slot = g_data.slow[static_cast<uint32>(g_data.slowCount) % 32];
++			slot[0] = now;
++			slot[1] = length;
++			slot[2] = g_data.compileCount - last.compileCount;
++			slot[3] = g_data.discMisses - last.discMisses;
++			for(int i = 0; i < ITEM_COUNT; i++) slot[4 + i] = g_data.time[i] - last.time[i];
++			g_data.slowCount += 1;
++		}
++		lastTime = now;
++		for(int i = 0; i < ITEM_COUNT; i++) last.time[i] = g_data.time[i];
++		last.compileCount = g_data.compileCount;
++		last.discMisses = g_data.discMisses;
++	}
++}
++#define PERF_SCOPE(item) PerfStats::SCOPE perfScope##item(PerfStats::item)
++#else
++#define PERF_SCOPE(item)
++#endif
+diff --git a/Source/Tier2.cpp b/Source/Tier2.cpp
+new file mode 100644
+index 0000000..ea0b4ef
+--- /dev/null
++++ b/Source/Tier2.cpp
+@@ -0,0 +1,134 @@
++#include "Tier2.h"
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include <emscripten/em_js.h>
++#include <cstddef>
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include "PerfStats.h"
++
++EM_JS_DEPS(Tier2, "malloc,$addFunction,$removeFunction,$freeTableIndexes,$wasmTable");
++
++//The optimizer itself is a separate script, next to the emulator (tier2.js)
++EM_JS(int, Tier2_Merge, (uint32_t* list, int count, uint32_t mask, uint32_t pc, uint32_t exc, uint32_t gpr, uint32_t gprEnd), {
++	try
++	{
++		if(self.psTier2 === undefined)
++		{
++			self.psTier2 = null;
++			importScripts(new URL('tier2.js', self.location.href).href);
++		}
++		if(!self.psTier2) return 0;
++		var blocks = [];
++		for(var i = 0; i < count; i++)
++		{
++			var p = HEAPU32[(list >> 2) + i * 3 + 1];
++			blocks.push({pc: HEAPU32[(list >> 2) + i * 3], bytes: new Uint8Array(HEAPU8.slice(p, p + HEAPU32[(list >> 2) + i * 3 + 2]))});
++		}
++		var result = self.psTier2(blocks, {mask: mask, pc: pc, exc: exc, gpr: gpr, gprEnd: gprEnd, proxies: 16});
++		if(!result) return 0;
++		var ptr = _malloc(result.bytes.length);
++		HEAPU8.set(result.bytes, ptr);
++		HEAPU32[list >> 2] = result.bytes.length;
++		return ptr;
++	}
++	catch(e)
++	{
++		if(!self.psTier2Failed) { self.psTier2Failed = 1; err('ERROR tier2: ' + e); }
++		return 0;
++	}
++});
++EM_JS(void, Tier2_Delete, (int index), { removeFunction(index); });
++
++EM_JS(int, Tier2_Load, (const void* code, int size), {
++	try
++	{
++		var instance = new WebAssembly.Instance(new WebAssembly.Module(HEAPU8.slice(code, code + size)), {env: {memory: wasmMemory, fctTable: Module.codeGenImportTable}});
++		return addFunction(instance.exports.codeGenFunc, 'vi');
++	}
++	catch(e)
++	{
++		if(!self.psTier2Failed) { self.psTier2Failed = 1; err('ERROR tier2: ' + e); }
++		return 0;
++	}
++});
++
++namespace
++{
++	std::mutex g_mutex;
++	std::condition_variable g_condition;
++	std::vector<Tier2::BLOCK> g_job;
++	uint32 g_addressMask = 0;
++	std::atomic<bool> g_done = false;
++	void* g_result = nullptr;
++	uint32 g_resultSize = 0;
++	bool g_started = false;
++
++	void ThreadProc()
++	{
++		while(1)
++		{
++			std::vector<Tier2::BLOCK> job;
++			{
++				std::unique_lock<std::mutex> lock(g_mutex);
++				g_condition.wait(lock, []() { return !g_job.empty(); });
++				job = std::move(g_job);
++				g_job.clear();
++			}
++			std::vector<uint32> list;
++			for(const auto& block : job)
++			{
++				list.push_back(block.address);
++				list.push_back(reinterpret_cast<uint32>(block.code->data()));
++				list.push_back(static_cast<uint32>(block.code->size()));
++			}
++			g_result = reinterpret_cast<void*>(Tier2_Merge(list.data(), static_cast<int>(job.size()), g_addressMask,
++			                                               offsetof(CMIPS, m_State.nPC), offsetof(CMIPS, m_State.nHasException),
++			                                               offsetof(CMIPS, m_State.nGPR), offsetof(CMIPS, m_State.nGPR) + sizeof(MIPSSTATE::nGPR)));
++			g_resultSize = list[0];
++			g_done = true;
++		}
++	}
++}
++
++void Tier2::Submit(std::vector<BLOCK> blocks, uint32 addressMask)
++{
++	{
++		std::lock_guard<std::mutex> lock(g_mutex);
++		g_done = false;
++		g_job = std::move(blocks);
++		g_addressMask = addressMask;
++	}
++	g_condition.notify_one();
++	if(!g_started)
++	{
++		g_started = true;
++		std::thread(ThreadProc).detach();
++	}
++}
++
++bool Tier2::Poll(bool wanted, uint32& function)
++{
++	function = 0;
++	if(!g_done) return false;
++	if(g_result != nullptr)
++	{
++		if(wanted)
++		{
++			PERF_SCOPE(COMPILE);
++			PerfStats::g_data.optimizeCount += 1;
++			function = Tier2_Load(g_result, static_cast<int>(g_resultSize));
++		}
++		free(g_result);
++		g_result = nullptr;
++	}
++	return true;
++}
++
++void Tier2::DeleteFunction(uint32 function)
++{
++	Tier2_Delete(static_cast<int>(function));
++}
++#endif
+diff --git a/Source/Tier2.h b/Source/Tier2.h
+new file mode 100644
+index 0000000..b51b4e4
+--- /dev/null
++++ b/Source/Tier2.h
+@@ -0,0 +1,18 @@
++#pragma once
++#include <vector>
++#include "BasicBlock.h"
++
++//Second compilation stage: merges the code of blocks that run together into a single function.
++//The merging is done by another thread, one job at a time.
++namespace Tier2
++{
++	struct BLOCK
++	{
++		uint32 address;
++		CBasicBlock::CodePtr code;
++	};
++	void Submit(std::vector<BLOCK>, uint32 addressMask);
++	//Returns true when the job is done. function is 0 if it failed or wasn't wanted anymore.
++	bool Poll(bool wanted, uint32& function);
++	void DeleteFunction(uint32);
++}
+diff --git a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
+index c8c72f9..d3a5183 100644
+--- a/Source/ee/EeExecutor.cpp
++++ b/Source/ee/EeExecutor.cpp
+@@ -43,6 +43,9 @@ CEeExecutor::CEeExecutor(CMIPS& context, uint8* ram)
+     , m_ram(ram)
+ {
+ 	m_pageSize = framework_getpagesize();
++#ifdef __EMSCRIPTEN__
++	m_optimize = true;
++#endif
+ }
+ 
+ void CEeExecutor::SetBlockFpRoundingModes(BlockFpRoundingModeMap blockFpRoundingModes)
+@@ -207,6 +210,9 @@ BasicBlockPtr CEeExecutor::BlockFactory(CMIPS& context, uint32 start, uint32 end
+ 			else
+ 			{
+ 				auto result = std::make_shared<CEeBasicBlock>(context, start, end, m_blockCategory);
++#ifdef __EMSCRIPTEN__
++	result->KeepCode();
++#endif
+ 				result->CopyFunctionFrom(basicBlock);
+ 				return result;
+ 			}
+@@ -214,6 +220,9 @@ BasicBlockPtr CEeExecutor::BlockFactory(CMIPS& context, uint32 start, uint32 end
+ 	}
+ 
+ 	auto result = std::make_shared<CEeBasicBlock>(context, start, end, m_blockCategory);
++#ifdef __EMSCRIPTEN__
++	result->KeepCode();
++#endif
+ 	if(blockFpRoundingModeOverride.has_value())
+ 	{
+ 		result->SetFpRoundingMode(blockFpRoundingModeOverride.value());
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
 index e990a2e..e02f297 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
@@ -3452,7 +4532,7 @@ index 7a805ae..77739ec 100644
  
  		for(unsigned int i = 0; i < pageCount; i++)
 diff --git a/Source/ui_js/CMakeLists.txt b/Source/ui_js/CMakeLists.txt
-index cf3518e..87237fa 100644
+index cf3518e..606b798 100644
 --- a/Source/ui_js/CMakeLists.txt
 +++ b/Source/ui_js/CMakeLists.txt
 @@ -53,17 +53,18 @@ target_link_libraries(Play PUBLIC ${UI_JS_PROJECT_LIBS})
@@ -3470,7 +4550,7 @@ index cf3518e..87237fa 100644
  #target_link_options(Play PRIVATE "-sASSERTIONS=2")
  target_link_options(Play PRIVATE "-sEXPORT_NAME=Play")
 -target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=2")
-+target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=6")
++target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=7")
  target_link_options(Play PRIVATE "-sWASM_BIGINT")
  target_link_options(Play PRIVATE "-sOFFSCREEN_FRAMEBUFFER=1")
  target_link_options(Play PRIVATE "-sENVIRONMENT=web,worker")
@@ -3553,18 +4633,19 @@ index 68eb2cc..997eb19 100644
 +	bool m_ownContext = false;
  };
 diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
-index 999e24c..74a9a9c 100644
+index 999e24c..da156c0 100644
 --- a/Source/ui_js/Main.cpp
 +++ b/Source/ui_js/Main.cpp
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,8 @@
  #include <cstdio>
 +#include <atomic>
 +#include "PerfStats.h"
++#include "CodeProfile.h"
 +#include <thread>
  #include <emscripten/bind.h>
  #include "Ps2VmJs.h"
  #include "GSH_OpenGLJs.h"
-@@ -13,6 +16,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
+@@ -13,6 +17,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
  EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_context = 0;
  std::shared_ptr<CInputProviderEmscripten> g_inputProvider;
  CSH_OpenAL* g_soundHandler = nullptr;
@@ -3572,7 +4653,7 @@ index 999e24c..74a9a9c 100644
  
  int main(int argc, const char** argv)
  {
-@@ -38,19 +42,37 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
+@@ -38,19 +43,37 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
  	return true;
  }
  
@@ -3612,7 +4693,7 @@ index 999e24c..74a9a9c 100644
  
  	{
  		//Size here needs to match the size of the canvas in HTML file.
-@@ -139,10 +161,65 @@ void clearStats()
+@@ -139,10 +162,69 @@ void clearStats()
  	CStatsManager::GetInstance().ClearStats();
  }
  
@@ -3636,6 +4717,10 @@ index 999e24c..74a9a9c 100644
 +extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMachine->GetGSHandler()->GetCapture().data(); }
 +extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
 +
++extern "C" EMSCRIPTEN_KEEPALIVE uint32* codeSeeds() { return CodeProfile::g_seeds; }
++extern "C" EMSCRIPTEN_KEEPALIVE void codeSeedsReady(uint32 count) { CodeProfile::g_seedCount = std::min<uint32>(count, CodeProfile::MAX); }
++extern "C" EMSCRIPTEN_KEEPALIVE const uint32* codeUsed() { return CodeProfile::g_used; }
++extern "C" EMSCRIPTEN_KEEPALIVE uint32 codeUsedCount() { return CodeProfile::g_usedCount; }
 +extern "C" EMSCRIPTEN_KEEPALIVE const double* perfData() { return reinterpret_cast<const double*>(&PerfStats::g_data); }
 +
 +//1: working, 2: done, 3: failed
@@ -3678,79 +4763,10 @@ index 999e24c..74a9a9c 100644
  	function("bootElf", &bootElf);
  	function("bootDiscImage", &bootDiscImage);
  	function("getFrames", &getFrames);
-diff --git a/deps/CodeGen b/deps/CodeGen
---- a/deps/CodeGen
-+++ b/deps/CodeGen
-@@ -1 +1 @@
--Subproject commit a5009f7dca062695b8e5aebbd71e67b4ddfa9251
-+Subproject commit a5009f7dca062695b8e5aebbd71e67b4ddfa9251-dirty
-diff --git a/deps/Dependencies b/deps/Dependencies
---- a/deps/Dependencies
-+++ b/deps/Dependencies
-@@ -1 +1 @@
--Subproject commit 8a5f6b1dea0b888b5a42b821e79470142bbea4e3
-+Subproject commit 8a5f6b1dea0b888b5a42b821e79470142bbea4e3-dirty
-diff --git a/Source/PerfStats.h b/Source/PerfStats.h
-new file mode 100644
-index 0000000..1468050
---- /dev/null
-+++ b/Source/PerfStats.h
-@@ -0,0 +1,51 @@
-+#pragma once
-+//Lightweight timing counters read by the web page (see ui_js/Main.cpp)
-+#ifdef __EMSCRIPTEN__
-+#include <atomic>
-+#include <emscripten.h>
-+#include "Types.h"
-+namespace PerfStats
-+{
-+	enum ITEM { EE, IOP, SPU, GSWAIT, LIMITER, DISC, COMPILE, ITEM_COUNT };
-+	struct DATA
-+	{
-+		double time[ITEM_COUNT];  //ms, total since start
-+		double compileCount;
-+		double discMisses;
-+		double slowCount;         //index of the next slot
-+		double slow[32][ITEM_COUNT + 4]; //when, length, blocks compiled, disc misses, time per item
-+	};
-+	inline DATA g_data = {};
-+	struct SCOPE
-+	{
-+		SCOPE(ITEM item) : item(item), start(emscripten_get_now()) {}
-+		~SCOPE() { g_data.time[item] += emscripten_get_now() - start; }
-+		ITEM item;
-+		double start;
-+	};
-+	inline void EndFrame()
-+	{
-+		static double lastTime = 0;
-+		static DATA last = {};
-+		double now = emscripten_get_now();
-+		double length = now - lastTime;
-+		if((lastTime != 0) && (length > 34) && (length < 5000))
-+		{
-+			auto slot = g_data.slow[static_cast<uint32>(g_data.slowCount) % 32];
-+			slot[0] = now;
-+			slot[1] = length;
-+			slot[2] = g_data.compileCount - last.compileCount;
-+			slot[3] = g_data.discMisses - last.discMisses;
-+			for(int i = 0; i < ITEM_COUNT; i++) slot[4 + i] = g_data.time[i] - last.time[i];
-+			g_data.slowCount += 1;
-+		}
-+		lastTime = now;
-+		for(int i = 0; i < ITEM_COUNT; i++) last.time[i] = g_data.time[i];
-+		last.compileCount = g_data.compileCount;
-+		last.discMisses = g_data.discMisses;
-+	}
-+}
-+#define PERF_SCOPE(item) PerfStats::SCOPE perfScope##item(PerfStats::item)
-+#else
-+#define PERF_SCOPE(item)
-+#endif
-diff --git a/CMakeLists.txt b/CMakeLists.txt
+diff --git a/deps/CodeGen/CMakeLists.txt b/deps/CodeGen/CMakeLists.txt
 index 836114a..bb0cddf 100644
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
+--- a/deps/CodeGen/CMakeLists.txt
++++ b/deps/CodeGen/CMakeLists.txt
 @@ -255,6 +255,6 @@ if(EMSCRIPTEN)
  	target_link_options(CodeGenTestSuite PRIVATE "-sWASM_BIGINT")
  	target_link_options(CodeGenTestSuite PRIVATE "-sEXPORTED_FUNCTIONS=['_main', '_CCrc32Test_GetNextByte', '_CCrc32Test_GetTableValue', '_CCall64Test_Add64', '_CCall64Test_Sub64', '_CCall64Test_AddMul64', '_CCall64Test_AddMul64_2', '_RegAllocTempTest_DummyFunction']")
@@ -3760,11 +4776,38 @@ index 836114a..bb0cddf 100644
 +	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fwasm-exceptions")
 +	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -msimd128")
  endif()
-diff --git a/src/MemoryFunction.cpp b/src/MemoryFunction.cpp
-index 73a3dab..5c78901 100644
---- a/src/MemoryFunction.cpp
-+++ b/src/MemoryFunction.cpp
-@@ -44,7 +44,7 @@
+diff --git a/deps/CodeGen/src/Jitter.cpp b/deps/CodeGen/src/Jitter.cpp
+index 11b6dee..564abd1 100644
+--- a/deps/CodeGen/src/Jitter.cpp
++++ b/deps/CodeGen/src/Jitter.cpp
+@@ -33,6 +33,8 @@ void CJitter::Begin()
+ 	m_nextTemporary = 1;
+ 	m_nextBlockId = 1;
+ 	m_basicBlocks.clear();
++	while(m_shadow.GetCount() != 0) m_shadow.Pull();
++	m_ifStack = {};
+ 
+ 	StartBlock(m_nextBlockId++);
+ }
+diff --git a/deps/CodeGen/src/Jitter_RegAlloc.cpp b/deps/CodeGen/src/Jitter_RegAlloc.cpp
+index b416ed6..2bada2d 100644
+--- a/deps/CodeGen/src/Jitter_RegAlloc.cpp
++++ b/deps/CodeGen/src/Jitter_RegAlloc.cpp
+@@ -14,6 +14,9 @@ using namespace Jitter;
+ 
+ void CJitter::AllocateRegisters(BASIC_BLOCK& basicBlock)
+ {
++	//Nothing to do if the target doesn't have any register to give (ie.: WebAssembly)
++	if((m_codeGen->GetAvailableRegisterCount() == 0) && (m_codeGen->GetAvailableMdRegisterCount() == 0)) return;
++
+ 	auto& symbolTable = basicBlock.symbolTable;
+ 
+ 	std::multimap<unsigned int, STATEMENT> loadStatements;
+diff --git a/deps/CodeGen/src/MemoryFunction.cpp b/deps/CodeGen/src/MemoryFunction.cpp
+index 73a3dab..7f67014 100644
+--- a/deps/CodeGen/src/MemoryFunction.cpp
++++ b/deps/CodeGen/src/MemoryFunction.cpp
+@@ -44,10 +44,11 @@
  #include <sys/mman.h>
  #include <pthread.h>
  #elif defined(MEMFUNC_USE_WASM)
@@ -3773,7 +4816,11 @@ index 73a3dab..5c78901 100644
  EM_JS(int, WasmCreateFunction, (emscripten::EM_VAL moduleHandle),
  {
  	let module = Emval.toValue(moduleHandle);
-@@ -55,6 +55,12 @@ EM_JS(int, WasmCreateFunction, (emscripten::EM_VAL moduleHandle),
++	if(!module) return 0;
+ 	let moduleInstance = new WebAssembly.Instance(module, {
+ 		env: {
+ 			memory: wasmMemory,
+@@ -55,6 +56,12 @@ EM_JS(int, WasmCreateFunction, (emscripten::EM_VAL moduleHandle),
  		}
  	});
  	let fct = moduleInstance.exports.codeGenFunc;
@@ -3786,3 +4833,29 @@ index 73a3dab..5c78901 100644
  	let fctId = addFunction(fct, 'vi');
  	return fctId;
  });
+@@ -73,7 +80,9 @@ EM_JS(emscripten::EM_VAL, WasmCreateModule, (uintptr_t code, uintptr_t size),
+ 	//	let url = URL.createObjectURL(blob);
+ 	//	console.log(url);
+ 	//}
+-	let module = new WebAssembly.Module(moduleBytes);
++	let module = null;
++	try { module = new WebAssembly.Module(moduleBytes); }
++	catch(e) { if(!self.psBadModules) { self.psBadModules = 1; err('ERROR module: ' + e); } }
+ 	return Emval.toHandle(module);
+ });
+ #else
+diff --git a/deps/Dependencies/cmake-modules/Header.cmake b/deps/Dependencies/cmake-modules/Header.cmake
+index 3195f06..f64c024 100644
+--- a/deps/Dependencies/cmake-modules/Header.cmake
++++ b/deps/Dependencies/cmake-modules/Header.cmake
+@@ -24,8 +24,8 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL "${CMAKE_SOURCE_DIR}")
+ 	elseif(EMSCRIPTEN)
+ 		message("-- Generating for JavaScript -- ")
+ 		set(TARGET_PLATFORM_JS TRUE)
+-		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions")
+-		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
++		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fwasm-exceptions")
++		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -msimd128")
+ 		add_definitions(-DHAVE_UNISTD_H) # Needed for zlib to build properly
+ 	else()
+ 		message("-- Generating for Unix compatible platform --")

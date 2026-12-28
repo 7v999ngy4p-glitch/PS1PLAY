@@ -1,7 +1,7 @@
 // PS2エミュレーターはマルチスレッドを使うため、ページに「分離」の設定(COOP/COEP)が要る。
 // GitHub Pagesでは設定できないので、ここで付け足す。
-const APP = 'ps2trial-app-v6';
-const SHELL = ['./', 'index.html', 'app.js', 'gltest.js', 'Play.js', 'Play.wasm', 'test.elf', '../portable/shared.js', '../portable/icon-180.png', '../portable/icon-192.png'];
+const APP = 'ps2trial-app-v7';
+const SHELL = ['./', 'index.html', 'app.js', 'gltest.js', 'tier2.js', 'codes.json', 'Play.js', 'Play.wasm', 'test.elf', '../portable/shared.js', '../portable/icon-180.png', '../portable/icon-192.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((k) => Promise.all(k.filter((x) => x.startsWith('ps2trial-app-') && x !== APP).map((x) => caches.delete(x)))).then(() => self.clients.claim())));
 const wrap = (r) => { if (!r || r.type === 'opaque' || r.status === 0) return r; const h = new Headers(r.headers); h.set('Cross-Origin-Opener-Policy', 'same-origin'); h.set('Cross-Origin-Embedder-Policy', 'require-corp'); h.set('Cross-Origin-Resource-Policy', 'same-origin'); return new Response(r.body, {status: r.status, statusText: r.statusText, headers: h}); };
