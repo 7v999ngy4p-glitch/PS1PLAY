@@ -168,6 +168,29 @@ void resumeVm() { g_virtualMachine->Resume(); }
 int getDrawCalls() { return CStatsManager::GetInstance().GetDrawCalls(); }
 std::string getDiscId() { auto id = g_virtualMachine->m_ee->m_os->GetExecutableName(); return id; }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void captureStart(int frames)
+{
+	if(auto gs = g_virtualMachine->GetGSHandler()) gs->StartCapture(frames);
+}
+extern "C" EMSCRIPTEN_KEEPALIVE int captureState()
+{
+	auto gs = g_virtualMachine->GetGSHandler();
+	return gs ? gs->GetCaptureState() : 0;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMachine->GetGSHandler()->GetCapture().data(); }
+extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
+
+static std::vector<uint8> g_replay;
+extern "C" EMSCRIPTEN_KEEPALIVE uint8* replayBuffer(int size)
+{
+	g_replay.resize(size);
+	return g_replay.data();
+}
+extern "C" EMSCRIPTEN_KEEPALIVE void replayStart(int loops)
+{
+	std::thread([loops]() { g_virtualMachine->GetGSHandler()->ReplayCapture(g_replay, loops); }).detach();
+}
+
 EMSCRIPTEN_BINDINGS(Play)
 {
 	using namespace emscripten;

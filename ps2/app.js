@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作3', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作4', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -102,6 +102,34 @@ function report(){
   var per = []; for (var i = 0; i < a.length; i += 10) per.push(av(a.slice(i, i + 10)));
   return ['PS2お試し ' + VER + ' の記録', 'ファイル: ' + (file ? file.name + ' / ' + (file.size / 1048576).toFixed(0) + ' MB' : '-') + ' / ' + id, '経過: ' + (t0 ? Math.round((Date.now() - t0) / 1000) : 0) + '秒', '速さ: 直近10秒の平均 ' + av(a.slice(-10)) + ' / 全体 ' + av(a) + ' コマ/秒', '10秒ごと: ' + per.slice(-60).join(' '), '1コマの描画: ' + av(hist.slice(-10).map(function(h){ return h.d; })), '表示した絵: ' + shown + '枚 / メモリ: ' + (M && M.wasmMemory ? Math.round(M.wasmMemory.buffer.byteLength / 1048576) + 'MB' : '-') + (stage ? ' / 止まっている場所: ' + stage : ''), 'ディスク読み込み: ' + (d ? d.reads + '回 / ' + (d.bytes / 1048576).toFixed(1) + ' MB' : '-'), '音: ' + (audio ? audio.state + (dead() ? '(止まっている)' : '') : 'なし'), '分離: ' + window.crossOriginIsolated + ' / コア数: ' + navigator.hardwareConcurrency, '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight, '', '--- エミュレーターの記録 ---'].concat(log.slice(0, 40).concat(log.length > 80 ? [{t:'…', n:1}] : [], log.slice(Math.max(40, log.length - 40))).map(function(l){ return l.t + (l.n > 1 ? ' (x' + l.n + ')' : ''); })).join('\n');
 }
+// 画面がおかしいとき用: 画像メモリと描画命令を0.5秒ぶん記録して、1つのzipで保存する
+var CRC = (function(){ var t = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+async function zip(files){
+  var parts = [], dir = [], pos = 0, enc = new TextEncoder();
+  for (var f of files) {
+    var d = f.data, c = -1; for (var i = 0; i < d.length; i++) c = CRC[(c ^ d[i]) & 255] ^ (c >>> 8); c = (c ^ -1) >>> 0;
+    var z = new Uint8Array(await new Response(new Blob([d]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer()), n = enc.encode(f.name);
+    var h = new DataView(new ArrayBuffer(30)); h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(8, 8, true); h.setUint32(14, c, true); h.setUint32(18, z.length, true); h.setUint32(22, d.length, true); h.setUint16(26, n.length, true);
+    var e = new DataView(new ArrayBuffer(46)); e.setUint32(0, 0x02014b50, true); e.setUint16(4, 20, true); e.setUint16(6, 20, true); e.setUint16(10, 8, true); e.setUint32(16, c, true); e.setUint32(20, z.length, true); e.setUint32(24, d.length, true); e.setUint16(28, n.length, true); e.setUint32(42, pos, true);
+    parts.push(h.buffer, n, z); dir.push(e.buffer, n); pos += 30 + n.length + z.length;
+  }
+  var size = dir.reduce(function(a, b){ return a + b.byteLength; }, 0), t = new DataView(new ArrayBuffer(22)); t.setUint32(0, 0x06054b50, true); t.setUint16(8, files.length, true); t.setUint16(10, files.length, true); t.setUint32(12, size, true); t.setUint32(16, pos, true);
+  return new Blob(parts.concat(dir, [t.buffer]), {type:'application/zip'});
+}
+$('cap').onclick = async function(){
+  var b = $('cap'); if (!M || !M._captureStart || b.disabled) return; b.disabled = true; b.textContent = '記録中…';
+  try {
+    M._captureStart(30);
+    for (var i = 0; M._captureState() !== 1 && i < 100; i++) await new Promise(function(r){ setTimeout(r, 20); });
+    for (i = 0; M._captureState() !== 2; i++) { if (i > 200) throw new Error('記録が終わらない'); await new Promise(function(r){ setTimeout(r, 50); }); }
+    var p = M._captureData(), data = new Uint8Array(M.wasmMemory.buffer).slice(p, p + M._captureSize());
+    var pic = await new Promise(function(r){ var c = document.createElement('canvas'), o = $('outputCanvas'); c.width = o.width; c.height = o.height; c.getContext('2d').drawImage(o, 0, 0); c.toBlob(r); });
+    var out = await zip([{name:'gs.bin', data:data}, {name:'screen.png', data:new Uint8Array(await pic.arrayBuffer())}, {name:'log.txt', data:new TextEncoder().encode(report())}]);
+    var a = document.createElement('a'); a.href = URL.createObjectURL(out); a.download = 'ps2-gamen.zip'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function(){ URL.revokeObjectURL(a.href); }, 60000);
+    b.textContent = '保存した';
+  } catch(e) { add('ERROR 画面データ: ' + (e.message || e)); b.textContent = '失敗'; }
+  setTimeout(function(){ b.textContent = '画面データ'; b.disabled = false; }, 3000);
+};
 $('rec').onclick = function(){ $('lt').textContent = report(); $('log').hidden = false; }; $('cl').onclick = function(){ $('log').hidden = true; };
 $('cp').onclick = function(){ var b = $('cp'); navigator.clipboard.writeText($('lt').textContent).then(function(){ b.textContent = 'コピーしました'; setTimeout(function(){ b.textContent = 'コピー'; }, 1500); }, function(){ b.textContent = '文字を長押ししてください'; }); };
 

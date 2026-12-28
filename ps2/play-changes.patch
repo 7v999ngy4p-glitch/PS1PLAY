@@ -1,5 +1,5 @@
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
-index e990a2e..4c1d14c 100644
+index e990a2e..705d2db 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
 +++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
 @@ -203,11 +203,14 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
@@ -25,15 +25,19 @@ index e990a2e..4c1d14c 100644
  
  	m_primBuffer = Framework::OpenGl::CBuffer::Create();
  	m_primVertexArray = GeneratePrimVertexArray();
-@@ -1360,6 +1364,7 @@ void CGSH_OpenGL::SetupTexture(uint64 primReg, uint64 tex0Reg, uint64 tex1Reg, u
+@@ -1360,8 +1364,10 @@ void CGSH_OpenGL::SetupTexture(uint64 primReg, uint64 tex0Reg, uint64 tex1Reg, u
  	m_fragmentParams.clampMin[1] = static_cast<float>(clampMin[1]);
  	m_fragmentParams.clampMax[0] = static_cast<float>(clampMax[0]);
  	m_fragmentParams.clampMax[1] = static_cast<float>(clampMax[1]);
-+	m_fragmentParams.indexFromAlpha = texInfo.alphaAsIndex ? 1.0f : 0.0f;
++	m_fragmentParams.fromFramebuffer = (texInfo.alphaAsIndex || (texInfo.fromFramebuffer && (tex0.nPsm == PSMCT32))) ? 1.0f : 0.0f;
  	m_fragmentParams.texA0 = static_cast<float>(texA.nTA0) / 255.f;
- 	m_fragmentParams.texA1 = static_cast<float>(texA.nTA1) / 255.f;
+-	m_fragmentParams.texA1 = static_cast<float>(texA.nTA1) / 255.f;
++	//Upper byte of PSMCT24 pixels can hold unrelated data, alpha always comes from TA0
++	m_fragmentParams.texA1 = static_cast<float>((tex0.nPsm == PSMCT24) ? texA.nTA0 : texA.nTA1) / 255.f;
  	m_validGlState &= ~GLSTATE_FRAGMENT_PARAMS;
-@@ -1720,16 +1725,24 @@ void CGSH_OpenGL::DoRenderPass()
+ }
+ 
+@@ -1720,16 +1726,24 @@ void CGSH_OpenGL::DoRenderPass()
  {
  	if((m_validGlState & GLSTATE_VERTEX_PARAMS) == 0)
  	{
@@ -62,7 +66,7 @@ index e990a2e..4c1d14c 100644
  		CHECKGLERROR();
  		m_validGlState |= GLSTATE_FRAGMENT_PARAMS;
  	}
-@@ -1782,20 +1795,30 @@ void CGSH_OpenGL::DoRenderPass()
+@@ -1782,20 +1796,30 @@ void CGSH_OpenGL::DoRenderPass()
  
  	if((m_validGlState & GLSTATE_TEXTURE) == 0)
  	{
@@ -102,7 +106,7 @@ index e990a2e..4c1d14c 100644
  
  		m_validGlState |= GLSTATE_TEXTURE;
  	}
-@@ -1806,8 +1829,29 @@ void CGSH_OpenGL::DoRenderPass()
+@@ -1806,8 +1830,29 @@ void CGSH_OpenGL::DoRenderPass()
  		m_validGlState |= GLSTATE_FRAMEBUFFER;
  	}
  
@@ -134,22 +138,23 @@ index e990a2e..4c1d14c 100644
  
  	glBindBuffer(GL_ARRAY_BUFFER, m_primBuffer);
  	glBufferData(GL_ARRAY_BUFFER, sizeof(PRIM_VERTEX) * m_vertexBuffer.size(), m_vertexBuffer.data(), GL_STREAM_DRAW);
-@@ -1881,7 +1925,8 @@ void CGSH_OpenGL::DrawToDepth(unsigned int primitiveType, uint64 primReg)
+@@ -1881,7 +1926,8 @@ void CGSH_OpenGL::DrawToDepth(unsigned int primitiveType, uint64 primReg)
  void CGSH_OpenGL::CopyToFb(
      int32 srcX0, int32 srcY0, int32 srcX1, int32 srcY1,
      int32 srcWidth, int32 srcHeight,
 -    int32 dstX0, int32 dstY0, int32 dstX1, int32 dstY1)
 +    int32 dstX0, int32 dstY0, int32 dstX1, int32 dstY1,
-+    bool fromGsMemory, bool writeAlpha)
++    bool fromGsMemory, bool writeAlpha, bool writeColor)
  {
  	m_validGlState &= ~(GLSTATE_BLEND | GLSTATE_COLORMASK | GLSTATE_SCISSOR | GLSTATE_PROGRAM);
  	m_validGlState &= ~(GLSTATE_VIEWPORT | GLSTATE_DEPTHTEST | GLSTATE_DEPTHMASK);
-@@ -1899,10 +1944,11 @@ void CGSH_OpenGL::CopyToFb(
+@@ -1899,10 +1945,12 @@ void CGSH_OpenGL::CopyToFb(
  	glDisable(GL_BLEND);
  	glDisable(GL_DEPTH_TEST);
  	glDisable(GL_SCISSOR_TEST);
 -	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, writeAlpha ? GL_TRUE : GL_FALSE);
++	GLboolean colorMask = writeColor ? GL_TRUE : GL_FALSE;
++	glColorMask(colorMask, colorMask, colorMask, writeAlpha ? GL_TRUE : GL_FALSE);
  	glDepthMask(GL_FALSE);
  
  	glUseProgram(*m_copyToFbProgram);
@@ -157,7 +162,7 @@ index e990a2e..4c1d14c 100644
  
  	glUniform2f(m_copyToFbSrcPositionUniform, positionX, positionY);
  	glUniform2f(m_copyToFbSrcSizeUniform, sizeX, sizeY);
-@@ -2097,31 +2143,86 @@ void CGSH_OpenGL::VertexKick(uint8 nRegister, uint64 nValue)
+@@ -2097,31 +2145,122 @@ void CGSH_OpenGL::VertexKick(uint8 nRegister, uint64 nValue)
  	}
  }
  
@@ -165,44 +170,29 @@ index e990a2e..4c1d14c 100644
 +// Copies exactly the transferred rectangle to a framebuffer living at the same place, since anything else in the
 +// touched pages may only exist on the GPU side. Returns false when the layouts don't match.
 +bool CGSH_OpenGL::CommitTransferRect(const FramebufferPtr& framebuffer, const BITBLTBUF& bltBuf, const TRXREG& trxReg, const TRXPOS& trxPos)
- {
--	if(m_trxCtx.nDirty)
--	{
--		FlushVertexBuffer();
--		m_renderState.isTextureStateValid = false;
--		m_renderState.isFramebufferStateValid = false;
++{
 +	bool dst32 = (bltBuf.nDstPsm == PSMCT32) || (bltBuf.nDstPsm == PSMCT24);
 +	bool fb32 = (framebuffer->m_psm == PSMCT32) || (framebuffer->m_psm == PSMCT24);
-+	if(!(dst32 && fb32) && (bltBuf.nDstPsm != framebuffer->m_psm)) return false;
++	bool upperOnly = (bltBuf.nDstPsm == PSMT8H) || (bltBuf.nDstPsm == PSMT4HL) || (bltBuf.nDstPsm == PSMT4HH);
++	if(!((dst32 || upperOnly) && fb32) && (bltBuf.nDstPsm != framebuffer->m_psm)) return false;
 +	if(bltBuf.GetDstWidth() != framebuffer->m_width) return false;
 +	if(bltBuf.GetDstPtr() < framebuffer->m_basePtr) return false;
- 
--		auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
--		auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
--		auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++
 +	auto pageSize = CGsPixelFormats::GetPsmPageSize(framebuffer->m_psm);
 +	uint32 offset = bltBuf.GetDstPtr() - framebuffer->m_basePtr;
 +	uint32 rowSize = (framebuffer->m_width / pageSize.first) * CGsPixelFormats::PAGESIZE;
 +	if((rowSize == 0) || (offset % rowSize) != 0) return false;
- 
--		auto [transferAddress, transferSize] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
++
 +	uint32 x0 = trxPos.nDSAX;
 +	uint32 y0 = trxPos.nDSAY + (offset / rowSize) * pageSize.second;
 +	if((x0 >= framebuffer->m_width) || (y0 >= framebuffer->m_height)) return false;
 +	uint32 width = std::min<uint32>(trxReg.nRRW, framebuffer->m_width - x0);
 +	uint32 height = std::min<uint32>(trxReg.nRRH, framebuffer->m_height - y0);
 +	if((width == 0) || (height == 0)) return true;
- 
--		m_textureCache.InvalidateRange(transferAddress, transferSize);
++
 +	//Bring in what was waiting for these pages before the new data goes on top
 +	CommitFramebufferDirtyPages(framebuffer, 0, framebuffer->m_height);
- 
--		bool isUpperByteTransfer = (bltBuf.nDstPsm == PSMT8H) || (bltBuf.nDstPsm == PSMT4HL) || (bltBuf.nDstPsm == PSMT4HH);
--		for(const auto& framebuffer : m_framebuffers)
--		{
--			if((framebuffer->m_psm == PSMCT24) && isUpperByteTransfer) continue;
--			framebuffer->m_cachedArea.Invalidate(transferAddress, transferSize);
--		}
++
 +	PrepareCopyToFbTexture(framebuffer->m_width, framebuffer->m_height, GetTextureFormatInfo(framebuffer->m_psm));
 +	((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr, framebuffer->m_width / 64, x0, y0, width, height);
 +
@@ -210,11 +200,47 @@ index e990a2e..4c1d14c 100644
 +	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->m_framebuffer);
 +	CopyToFb(x0, y0, x0 + width, y0 + height, framebuffer->m_width, framebuffer->m_height,
 +	         x0 * m_fbScale, y0 * m_fbScale, (x0 + width) * m_fbScale, (y0 + height) * m_fbScale,
-+	         true, (bltBuf.nDstPsm != PSMCT24) && (framebuffer->m_psm != PSMCT24));
++	         true, (bltBuf.nDstPsm != PSMCT24) && (framebuffer->m_psm != PSMCT24), !upperOnly);
 +	framebuffer->m_resolveNeeded = true;
 +	return true;
 +}
 +
++void CGSH_OpenGL::CommitUpperBytes(const FramebufferPtr& framebuffer, uint32 address, uint32 size)
+ {
+-	if(m_trxCtx.nDirty)
++	uint32 fbStart = framebuffer->m_basePtr;
++	if(((address + size) <= fbStart) || (framebuffer->m_width == 0)) return;
++	auto pageSize = CGsPixelFormats::GetPsmPageSize(framebuffer->m_psm);
++	uint32 pagesX = framebuffer->m_width / pageSize.first;
++	uint32 pageCount = pagesX * (framebuffer->m_height / pageSize.second);
++	uint32 first = (address <= fbStart) ? 0 : (address - fbStart) / CGsPixelFormats::PAGESIZE;
++	uint32 last = std::min<uint32>((address + size - fbStart + CGsPixelFormats::PAGESIZE - 1) / CGsPixelFormats::PAGESIZE, pageCount);
++	if(first >= last) return;
++
++	CommitFramebufferDirtyPages(framebuffer, 0, framebuffer->m_height);
++	PrepareCopyToFbTexture(framebuffer->m_width, framebuffer->m_height, GetTextureFormatInfo(framebuffer->m_psm));
++	m_validGlState &= ~(GLSTATE_SCISSOR | GLSTATE_FRAMEBUFFER | GLSTATE_TEXTURE);
++	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->m_framebuffer);
++	while(first < last)
+ 	{
+-		FlushVertexBuffer();
+-		m_renderState.isTextureStateValid = false;
+-		m_renderState.isFramebufferStateValid = false;
++		//One run of pages per row
++		uint32 count = std::min<uint32>(last - first, pagesX - (first % pagesX));
++		uint32 x = (first % pagesX) * pageSize.first, y = (first / pagesX) * pageSize.second;
++		uint32 w = count * pageSize.first, h = pageSize.second;
++		((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr, framebuffer->m_width / 64, x, y, w, h);
++		CopyToFb(x, y, x + w, y + h, framebuffer->m_width, framebuffer->m_height,
++		         x * m_fbScale, y * m_fbScale, (x + w) * m_fbScale, (y + h) * m_fbScale, true, true, false);
++		first += count;
++	}
++	framebuffer->m_resolveNeeded = true;
++}
+ 
+-		auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
+-		auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
+-		auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
 +void CGSH_OpenGL::PrepareCopyToFbTexture(uint32 width, uint32 height, const TEXTUREFORMAT_INFO& format)
 +{
 +	glActiveTexture(GL_TEXTURE0);
@@ -228,17 +254,21 @@ index e990a2e..4c1d14c 100644
 +	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 +	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 +}
-+
+ 
+-		auto [transferAddress, transferSize] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
 +void CGSH_OpenGL::ProcessTransferToVram(bool dirty)
 +{
 +	FlushVertexBuffer();
 +	m_renderState.isTextureStateValid = false;
 +	m_renderState.isFramebufferStateValid = false;
-+
+ 
+-		m_textureCache.InvalidateRange(transferAddress, transferSize);
 +	auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
 +	auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
 +	auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
-+
+ 
+-		bool isUpperByteTransfer = (bltBuf.nDstPsm == PSMT8H) || (bltBuf.nDstPsm == PSMT4HL) || (bltBuf.nDstPsm == PSMT4HH);
+-		for(const auto& framebuffer : m_framebuffers)
 +	auto [transferAddress, transferSize] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
 +
 +	if(dirty) m_textureCache.InvalidateRange(transferAddress, transferSize);
@@ -249,6 +279,14 @@ index e990a2e..4c1d14c 100644
 +		if((framebuffer->m_psm == PSMCT24) && isUpperByteTransfer) continue;
 +		//The GPU may have drawn over the picture since the last identical transfer, so this can't rely on 'dirty'
 +		if(CommitTransferRect(framebuffer, bltBuf, trxReg, trxPos)) continue;
++		if(isUpperByteTransfer && (framebuffer->m_psm == PSMCT32))
+ 		{
+-			if((framebuffer->m_psm == PSMCT24) && isUpperByteTransfer) continue;
+-			framebuffer->m_cachedArea.Invalidate(transferAddress, transferSize);
++			//Colors aren't touched by this transfer and might only exist on the GPU side
++			CommitUpperBytes(framebuffer, transferAddress, transferSize);
++			continue;
+ 		}
 +		if(dirty) framebuffer->m_cachedArea.Invalidate(transferAddress, transferSize);
  	}
  }
@@ -261,7 +299,7 @@ index e990a2e..4c1d14c 100644
  void CGSH_OpenGL::ProcessLocalToHostTransfer()
  {
  	//This is constrained to work only with ps2autotest, will be unconstrained later
-@@ -2187,6 +2288,9 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
+@@ -2187,6 +2326,9 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
  	bool foundSrc = srcFramebufferIterator != std::end(m_framebuffers);
  	bool foundDest = dstFramebufferIterator != std::end(m_framebuffers);
  
@@ -271,7 +309,7 @@ index e990a2e..4c1d14c 100644
  	if(foundSrc && foundDest)
  	{
  		FlushVertexBuffer();
-@@ -2194,18 +2298,24 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
+@@ -2194,18 +2336,24 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
  
  		const auto& srcFramebuffer = (*srcFramebufferIterator);
  		const auto& dstFramebuffer = (*dstFramebufferIterator);
@@ -307,7 +345,7 @@ index e990a2e..4c1d14c 100644
  	}
  	else if(foundSrc && !foundDest)
  	{
-@@ -2234,17 +2344,69 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
+@@ -2234,17 +2382,108 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
  				for(uint32 x = 0; x < trxReg.nRRW; x++)
  				{
  					auto pixel = imgbuffer.GetPixel(x, y);
@@ -363,6 +401,45 @@ index e990a2e..4c1d14c 100644
 +	case PSMT8: CopyVramPixels<CGsPixelFormats::CPixelIndexorPSMT8, CGsPixelFormats::CPixelIndexorPSMT8>(m_pRAM, bltBuf, reg, pos); break;
 +	case PSMT4: CopyVramPixels<CGsPixelFormats::CPixelIndexorPSMT4, CGsPixelFormats::CPixelIndexorPSMT4>(m_pRAM, bltBuf, reg, pos); break;
 +	default: break;
++	}
++}
++
++// [base, width, height, psm] + RGBA pixels for each framebuffer
++static const uint32 CAPTURE_FB_HEIGHT = 512;
++
++void CGSH_OpenGL::DumpFramebuffers(std::vector<uint8>& out)
++{
++	FlushVertexBuffer();
++	m_renderState.isValid = false;
++	m_validGlState = 0;
++	for(const auto& framebuffer : m_framebuffers)
++	{
++		uint32 header[4] = {framebuffer->m_basePtr, framebuffer->m_width, CAPTURE_FB_HEIGHT, framebuffer->m_psm};
++		size_t pos = out.size();
++		out.resize(pos + sizeof(header) + (framebuffer->m_width * CAPTURE_FB_HEIGHT * 4));
++		memcpy(out.data() + pos, header, sizeof(header));
++		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->m_framebuffer);
++		glReadPixels(0, 0, framebuffer->m_width, CAPTURE_FB_HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, out.data() + pos + sizeof(header));
++	}
++}
++
++void CGSH_OpenGL::RestoreFramebuffers(const uint8* data, uint32 size)
++{
++	FlushVertexBuffer();
++	m_renderState.isValid = false;
++	m_validGlState = 0;
++	m_framebuffers.clear();
++	m_depthbuffers.clear();
++	m_textureCache.Flush();
++	uint32 header[4];
++	for(uint32 pos = 0; (pos + sizeof(header)) <= size;)
++	{
++		memcpy(header, data + pos, sizeof(header));
++		auto framebuffer = FramebufferPtr(new CFramebuffer(header[0], header[1], FRAMEBUFFER_HEIGHT, header[3], m_fbScale, m_multisampleEnabled));
++		m_framebuffers.push_back(framebuffer);
++		glBindTexture(GL_TEXTURE_2D, framebuffer->m_texture);
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, header[1], header[2], GL_RGBA, GL_UNSIGNED_BYTE, data + pos + sizeof(header));
++		pos += sizeof(header) + (header[1] * header[2] * 4);
  	}
  }
  
@@ -379,7 +456,7 @@ index e990a2e..4c1d14c 100644
  void CGSH_OpenGL::ProcessClutTransfer(uint32 csa, uint32)
  {
  	FlushVertexBuffer();
-@@ -2495,14 +2657,7 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
+@@ -2495,14 +2734,7 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
  {
  	auto texFormat = GetTextureFormatInfo(framebuffer->m_psm);
  
@@ -395,7 +472,7 @@ index e990a2e..4c1d14c 100644
  	((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr,
  	                                                  framebuffer->m_width / 64, 0, 0, framebuffer->m_width, framebuffer->m_height);
  	CHECKGLERROR();
-@@ -2520,38 +2675,10 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
+@@ -2520,38 +2752,10 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
  
  void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer, unsigned int minY, unsigned int maxY)
  {
@@ -434,7 +511,7 @@ index e990a2e..4c1d14c 100644
  	while(cachedArea.HasDirtyPages())
  	{
  		auto dirtyRect = cachedArea.GetDirtyPageRect();
-@@ -2583,7 +2710,9 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
+@@ -2583,7 +2787,9 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
  		}
  
  		m_validGlState &= ~(GLSTATE_SCISSOR | GLSTATE_FRAMEBUFFER | GLSTATE_TEXTURE);
@@ -446,7 +523,7 @@ index e990a2e..4c1d14c 100644
  		((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr, framebuffer->m_width / 64,
  		                                                  texX, texY, texWidth, texHeight);
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.h b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
-index 290deb7..76ae4ec 100644
+index 290deb7..9742285 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL.h
 +++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
 @@ -1,7 +1,9 @@
@@ -465,20 +542,31 @@ index 290deb7..76ae4ec 100644
  		float alphaFix;
  		float fogColor[3];
 -		float padding2;
-+		float indexFromAlpha;
++		float fromFramebuffer;
  	};
  	static_assert(sizeof(FRAGMENTPARAMS) == 0x40, "Size of FRAGMENTPARAMS must be 64 bytes.");
  
-@@ -348,7 +350,21 @@ private:
+@@ -273,6 +275,7 @@ private:
+ 		float scaleRatioX = 1;
+ 		float scaleRatioY = 1;
+ 		bool alphaAsIndex = false;
++		bool fromFramebuffer = false;
+ 	};
+ 
+ 	struct TEXTUREFORMAT_INFO
+@@ -348,7 +351,24 @@ private:
  	void FlushVertexBuffer();
  	void DoRenderPass();
  
 -	void CopyToFb(int32, int32, int32, int32, int32, int32, int32, int32, int32, int32);
-+	void CopyToFb(int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, bool fromGsMemory = true, bool writeAlpha = true);
++	void CopyToFb(int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, bool fromGsMemory = true, bool writeAlpha = true, bool writeColor = true);
++	void CommitUpperBytes(const FramebufferPtr&, uint32, uint32);
 +	void PrepareCopyToFbTexture(uint32, uint32, const TEXTUREFORMAT_INFO&);
 +	bool CommitTransferRect(const FramebufferPtr&, const BITBLTBUF&, const TRXREG&, const TRXPOS&);
 +	void ProcessTransferToVram(bool);
 +	void CopyVram(const BITBLTBUF&, const TRXREG&, const TRXPOS&);
++	void DumpFramebuffers(std::vector<uint8>&) override;
++	void RestoreFramebuffers(const uint8*, uint32) override;
 +	void SnapshotFramebuffer(const FramebufferPtr&, int32, int32, int32, int32);
 +
 +	//Without dual source blending, alpha is kept doubled in framebuffers (0x80 -> 1.0)
@@ -492,7 +580,7 @@ index 290deb7..76ae4ec 100644
  	void DrawToDepth(unsigned int, uint64);
  
  	void SetRenderingContext(uint64);
-@@ -427,6 +443,8 @@ private:
+@@ -427,6 +447,8 @@ private:
  	Framework::OpenGl::CVertexArray m_copyToFbVertexArray;
  	GLint m_copyToFbSrcPositionUniform = -1;
  	GLint m_copyToFbSrcSizeUniform = -1;
@@ -501,7 +589,7 @@ index 290deb7..76ae4ec 100644
  
  	TextureCache m_textureCache;
  	PaletteList m_paletteCache;
-@@ -471,6 +489,10 @@ private:
+@@ -471,6 +493,10 @@ private:
  	uint32 m_validGlState = 0;
  	VERTEXPARAMS m_vertexParams;
  	FRAGMENTPARAMS m_fragmentParams;
@@ -513,14 +601,14 @@ index 290deb7..76ae4ec 100644
  	Framework::OpenGl::CBuffer m_fragmentParamsBuffer;
  	VertexBuffer m_vertexBuffer;
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp
-index 3f37572..8ebf552 100644
+index 3f37572..ac84bde 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp
 +++ b/Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp
 @@ -188,6 +188,7 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
  	shaderBuilder << "	uint g_alphaRef;" << std::endl;
  	shaderBuilder << "	float g_alphaFix;" << std::endl;
  	shaderBuilder << "	vec3 g_fogColor;" << std::endl;
-+	shaderBuilder << "	float g_indexFromAlpha;" << std::endl;
++	shaderBuilder << "	float g_fromFramebuffer;" << std::endl;
  	shaderBuilder << "};" << std::endl;
  
  	if(caps.texClampS == TEXTURE_CLAMP_MODE_REGION_REPEAT || caps.texClampT == TEXTURE_CLAMP_MODE_REGION_REPEAT)
@@ -532,7 +620,7 @@ index 3f37572..8ebf552 100644
 +#ifdef USE_DUALSOURCE_BLENDING
 +	shaderBuilder << "float getIndex(vec4 c) { return c.r * 255.0; }" << std::endl;
 +#else
-+	shaderBuilder << "float getIndex(vec4 c) { return (g_indexFromAlpha != 0.0) ? floor(c.a * 127.5 + 0.25) : (c.r * 255.0); }" << std::endl;
++	shaderBuilder << "float getIndex(vec4 c) { return (g_fromFramebuffer != 0.0) ? floor(c.a * 127.5 + 0.25) : (c.r * 255.0); }" << std::endl;
 +#endif
 +
  	shaderBuilder << "float combineColors(float a, float b)" << std::endl;
@@ -562,7 +650,18 @@ index 3f37572..8ebf552 100644
  
  			if(caps.texSourceMode == TEXTURE_SOURCE_MODE_IDX4)
  			{
-@@ -734,12 +742,14 @@ Framework::OpenGl::ProgramPtr CGSH_OpenGL::GenerateCopyToFbProgram()
+@@ -299,6 +307,10 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
+ 	else if(caps.texSourceMode == TEXTURE_SOURCE_MODE_STD)
+ 	{
+ 		shaderBuilder << "	textureColor = expandAlpha(texture(g_texture, texCoord.st));" << std::endl;
++#ifndef USE_DUALSOURCE_BLENDING
++		//Alpha is kept doubled in framebuffers
++		shaderBuilder << "	if(g_fromFramebuffer != 0.0) textureColor.a *= 0.502;" << std::endl;
++#endif
+ 	}
+ 
+ 	if(caps.texSourceMode != TEXTURE_SOURCE_MODE_NONE)
+@@ -734,12 +746,14 @@ Framework::OpenGl::ProgramPtr CGSH_OpenGL::GenerateCopyToFbProgram()
  		std::stringstream shaderBuilder;
  		shaderBuilder << GLSL_VERSION << std::endl;
  		shaderBuilder << "precision mediump float;" << std::endl;
@@ -578,6 +677,214 @@ index 3f37572..8ebf552 100644
  		shaderBuilder << "}" << std::endl;
  
  		pixelShader.SetSource(shaderBuilder.str().c_str());
+diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp
+index 01a1217..a204113 100644
+--- a/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp
++++ b/Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp
+@@ -173,6 +173,7 @@ CGSH_OpenGL::TEXTURE_INFO CGSH_OpenGL::SearchTextureFramebuffer(const TEX0& tex0
+ 		float scaleRatioY = static_cast<float>(tex0.GetHeight()) / static_cast<float>(framebuffer->m_height);
+ 
+ 		texInfo.textureHandle = framebuffer->m_texture;
++		texInfo.fromFramebuffer = true;
+ 		texInfo.scaleRatioX = scaleRatioX;
+ 		texInfo.scaleRatioY = scaleRatioY;
+ 		return texInfo;
+diff --git a/Source/gs/GSHandler.cpp b/Source/gs/GSHandler.cpp
+index 57e58ba..300e3fb 100644
+--- a/Source/gs/GSHandler.cpp
++++ b/Source/gs/GSHandler.cpp
+@@ -347,6 +347,114 @@ void CGSHandler::TriggerFrameDump(const FrameDumpCallback& frameDumpCallback)
+ #endif
+ }
+ 
++void CGSHandler::StartCapture(uint32 frames)
++{
++	m_mailBox.SendCall([this, frames]() {
++		if(m_captureState == 1) return;
++		m_capturePending = frames;
++	});
++}
++
++void CGSHandler::CaptureAdd(uint8 type, const void* data, uint32 size)
++{
++	size_t pos = m_capture.size();
++	m_capture.resize(pos + 8 + size);
++	uint32 header[2] = {type, size};
++	memcpy(m_capture.data() + pos, header, 8);
++	if(size != 0) memcpy(m_capture.data() + pos + 8, data, size);
++}
++
++struct CAPTURE_PRIV
++{
++	uint64 pmode, smode2, dispfb1, display1, dispfb2, display2;
++	uint32 crtMode, cbp0, cbp1, reserved;
++};
++
++void CGSHandler::CaptureNewFrame()
++{
++	if(m_captureState == 1)
++	{
++		CAPTURE_PRIV priv = {m_nPMODE, m_nSMODE2, m_nDISPFB1.value.q, m_nDISPLAY1.value.q, m_nDISPFB2.value.q, m_nDISPLAY2.value.q, static_cast<uint32>(m_crtMode), m_nCBP0, m_nCBP1, 0};
++		CaptureAdd(3, &priv, sizeof(priv));
++		if((--m_captureFrames == 0) || (m_capture.size() > 0x4000000)) m_captureState = 2;
++	}
++	else if(m_capturePending != 0)
++	{
++		m_captureFrames = m_capturePending;
++		m_capturePending = 0;
++		m_capture.clear();
++		CaptureAdd(4, m_pRAM, RAMSIZE);
++		CaptureAdd(5, m_nReg, sizeof(m_nReg));
++		CaptureAdd(6, m_pCLUT, CLUTSIZE);
++		std::vector<uint8> buffers;
++		DumpFramebuffers(buffers);
++		CaptureAdd(7, buffers.data(), static_cast<uint32>(buffers.size()));
++		m_captureState = 1;
++	}
++}
++
++void CGSHandler::ReplayCapture(const std::vector<uint8>& capture, uint32 loops)
++{
++	for(uint32 loop = 0; loop < loops; loop++)
++	{
++		for(size_t pos = 0; (pos + 8) <= capture.size();)
++		{
++			uint32 header[2];
++			memcpy(header, capture.data() + pos, 8);
++			const uint8* data = capture.data() + pos + 8;
++			pos += 8 + header[1];
++			if(pos > capture.size()) break;
++			switch(header[0])
++			{
++			case 1:
++				SendGSCall([this, data, count = header[1] / static_cast<uint32>(sizeof(RegisterWrite))]() {
++					for(uint32 i = 0; i < count; i++)
++					{
++						RegisterWrite write;
++						memcpy(&write, data + (i * sizeof(RegisterWrite)), sizeof(write));
++						WriteRegisterImpl(write.first, write.second);
++					}
++				}, true);
++				break;
++			case 2:
++				SendGSCall([this, data, size = header[1]]() {
++					std::vector<uint8> image(data, data + size);
++					image.resize(size + 0x10);
++					FeedImageDataImpl(image.data(), size);
++				}, true);
++				break;
++			case 3:
++			{
++				CAPTURE_PRIV priv;
++				memcpy(&priv, data, sizeof(priv));
++				m_nPMODE = priv.pmode;
++				m_nSMODE2 = priv.smode2;
++				m_nDISPFB1.value.q = priv.dispfb1;
++				m_nDISPLAY1.value.q = priv.display1;
++				m_nDISPFB2.value.q = priv.dispfb2;
++				m_nDISPLAY2.value.q = priv.display2;
++				m_crtMode = static_cast<CRT_MODE>(priv.crtMode);
++				SendGSCall([this]() { MarkNewFrame(); }, true);
++				Flip(FLIP_FLAG_WAIT | FLIP_FLAG_FORCE);
++			}
++			break;
++			case 4:
++				if(loop == 0) SendGSCall([this, data]() { memcpy(m_pRAM, data, RAMSIZE); WriteBackMemoryCache(); }, true);
++				break;
++			case 5:
++				if(loop == 0) SendGSCall([this, data]() { memcpy(m_nReg, data, sizeof(m_nReg)); }, true);
++				break;
++			case 6:
++				if(loop == 0) SendGSCall([this, data]() { memcpy(m_pCLUT, data, CLUTSIZE); ProcessClutTransfer(0, 0); }, true);
++				break;
++			case 7:
++				if(loop == 0) SendGSCall([this, data, size = header[1]]() { RestoreFramebuffers(data, size); }, true);
++				break;
++			}
++		}
++	}
++}
++
+ void CGSHandler::UpdateFrameDumpState()
+ {
+ #ifdef DEBUGGER_INCLUDED
+@@ -587,6 +695,7 @@ void CGSHandler::MarkNewFrame()
+ 	OnNewFrame(m_drawCallCount);
+ 	m_drawCallCount = 0;
+ 	UpdateFrameDumpState();
++	CaptureNewFrame();
+ #if LOGGING_ENABLED
+ 	CLog::GetInstance().Print(LOG_NAME, "Frame Done.\r\n---------------------------------------------------------------------------------\r\n");
+ #endif
+@@ -641,6 +750,7 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
+ 			    m_frameDump->AddImagePacket(imageData, length);
+ 		    }
+ #endif
++		    if(m_captureState == 1) CaptureAdd(2, imageData, length);
+ 		    FeedImageDataImpl(imageData, length);
+ 		    delete[] imageData;
+ 	    });
+@@ -672,6 +782,12 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
+ 		    });
+ 	}
+ #endif
++	if((m_captureState == 1) && (m_writeBufferSize != m_writeBufferProcessIndex))
++	{
++		SendGSCall([this, packet = m_currentWriteBuffer + m_writeBufferProcessIndex, packetSize = m_writeBufferSize - m_writeBufferProcessIndex]() {
++			if(m_captureState == 1) CaptureAdd(1, packet, packetSize * sizeof(RegisterWrite));
++		});
++	}
+ 	for(uint32 writeIndex = m_writeBufferProcessIndex; writeIndex < m_writeBufferSize; writeIndex++)
+ 	{
+ 		const auto& write = m_currentWriteBuffer[writeIndex];
+diff --git a/Source/gs/GSHandler.h b/Source/gs/GSHandler.h
+index 66bfe59..7690cbc 100644
+--- a/Source/gs/GSHandler.h
++++ b/Source/gs/GSHandler.h
+@@ -837,6 +837,13 @@ public:
+ 
+ 	void InitFromFrameDump(CFrameDump*);
+ 
++	//Records everything sent to the GS for a few frames, along with its memory, to reproduce drawing issues
++	void StartCapture(uint32 frames);
++	int GetCaptureState() const { return m_captureState; } //0: none, 1: running, 2: ready
++	const std::vector<uint8>& GetCapture() const { return m_capture; }
++	void ReplayCapture(const std::vector<uint8>&, uint32 loops);
++
++
+ 	bool GetDrawEnabled() const;
+ 	void SetDrawEnabled(bool);
+ 
+@@ -1129,6 +1136,14 @@ protected:
+ #endif
+ 	std::atomic<int> m_framesInFlight;
+ 	bool m_threadDone = false;
++	virtual void DumpFramebuffers(std::vector<uint8>&) {}
++	virtual void RestoreFramebuffers(const uint8*, uint32) {}
++	void CaptureAdd(uint8 type, const void* data, uint32 size);
++	void CaptureNewFrame();
++	std::vector<uint8> m_capture;
++	std::atomic<int> m_captureState{0};
++	uint32 m_captureFrames = 0;
++	uint32 m_capturePending = 0;
+ 	std::unique_ptr<CFrameDump> m_frameDump;
+ 	FrameDumpCallback m_frameDumpCallback;
+ 	bool m_regsDirty = false;
+diff --git a/Source/gs/GsCachedArea.cpp b/Source/gs/GsCachedArea.cpp
+index 7a805ae..77739ec 100644
+--- a/Source/gs/GsCachedArea.cpp
++++ b/Source/gs/GsCachedArea.cpp
+@@ -115,7 +115,9 @@ void CGsCachedArea::Invalidate(uint32 memoryStart, uint32 memorySize)
+ 	{
+ 		//Find the pages that are touched by this transfer
+ 		uint32 pageStart = (memoryStart < m_bufPtr) ? 0 : ((memoryStart - m_bufPtr) / CGsPixelFormats::PAGESIZE);
+-		uint32 pageCount = (memorySize + CGsPixelFormats::PAGESIZE - 1) / CGsPixelFormats::PAGESIZE;
++		//The range might not start on a page boundary: count up to the page holding its last byte
++		uint32 pageEnd = (memoryStart + memorySize - m_bufPtr + CGsPixelFormats::PAGESIZE - 1) / CGsPixelFormats::PAGESIZE;
++		uint32 pageCount = pageEnd - pageStart;
+ 		uint32 areaPageCount = GetPageCount();
+ 
+ 		for(unsigned int i = 0; i < pageCount; i++)
 diff --git a/Source/ui_js/CMakeLists.txt b/Source/ui_js/CMakeLists.txt
 index cf3518e..f1c5142 100644
 --- a/Source/ui_js/CMakeLists.txt
@@ -680,7 +987,7 @@ index 68eb2cc..997eb19 100644
 +	bool m_ownContext = false;
  };
 diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
-index 999e24c..f6c0977 100644
+index 999e24c..65b8eb3 100644
 --- a/Source/ui_js/Main.cpp
 +++ b/Source/ui_js/Main.cpp
 @@ -1,4 +1,6 @@
@@ -738,7 +1045,7 @@ index 999e24c..f6c0977 100644
  
  	{
  		//Size here needs to match the size of the canvas in HTML file.
-@@ -139,10 +160,25 @@ void clearStats()
+@@ -139,10 +160,48 @@ void clearStats()
  	CStatsManager::GetInstance().ClearStats();
  }
  
@@ -749,6 +1056,29 @@ index 999e24c..f6c0977 100644
 +void resumeVm() { g_virtualMachine->Resume(); }
 +int getDrawCalls() { return CStatsManager::GetInstance().GetDrawCalls(); }
 +std::string getDiscId() { auto id = g_virtualMachine->m_ee->m_os->GetExecutableName(); return id; }
++
++extern "C" EMSCRIPTEN_KEEPALIVE void captureStart(int frames)
++{
++	if(auto gs = g_virtualMachine->GetGSHandler()) gs->StartCapture(frames);
++}
++extern "C" EMSCRIPTEN_KEEPALIVE int captureState()
++{
++	auto gs = g_virtualMachine->GetGSHandler();
++	return gs ? gs->GetCaptureState() : 0;
++}
++extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMachine->GetGSHandler()->GetCapture().data(); }
++extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
++
++static std::vector<uint8> g_replay;
++extern "C" EMSCRIPTEN_KEEPALIVE uint8* replayBuffer(int size)
++{
++	g_replay.resize(size);
++	return g_replay.data();
++}
++extern "C" EMSCRIPTEN_KEEPALIVE void replayStart(int loops)
++{
++	std::thread([loops]() { g_virtualMachine->GetGSHandler()->ReplayCapture(g_replay, loops); }).detach();
++}
 +
  EMSCRIPTEN_BINDINGS(Play)
  {
@@ -776,16 +1106,3 @@ diff --git a/deps/Dependencies b/deps/Dependencies
 @@ -1 +1 @@
 -Subproject commit 8a5f6b1dea0b888b5a42b821e79470142bbea4e3
 +Subproject commit 8a5f6b1dea0b888b5a42b821e79470142bbea4e3-dirty
-diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 836114a..bb0cddf 100644
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -255,6 +255,6 @@ if(EMSCRIPTEN)
- 	target_link_options(CodeGenTestSuite PRIVATE "-sWASM_BIGINT")
- 	target_link_options(CodeGenTestSuite PRIVATE "-sEXPORTED_FUNCTIONS=['_main', '_CCrc32Test_GetNextByte', '_CCrc32Test_GetTableValue', '_CCall64Test_Add64', '_CCall64Test_Sub64', '_CCall64Test_AddMul64', '_CCall64Test_AddMul64_2', '_RegAllocTempTest_DummyFunction']")
- 	target_link_options(CodeGenTestSuite PRIVATE "-sALLOW_TABLE_GROWTH")
--	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions")
--	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
-+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fwasm-exceptions")
-+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -msimd128")
- endif()
