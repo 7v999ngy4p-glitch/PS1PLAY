@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作8', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作9', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -68,6 +68,16 @@ function workerGL(){
     } catch(e) { end(false, e.message); }
   });
 }
+// 音をページの処理と切り離して鳴らす(だめなら従来の方法)
+async function soundRing(){
+  if (!audio || !audio.audioWorklet || typeof AudioWorkletNode === 'undefined' || /[?&]oldsound/.test(location.search)) return false;
+  try {
+    await Promise.race([audio.audioWorklet.addModule('audio.js'), new Promise(function(r, ng){ setTimeout(function(){ ng(new Error('返事なし')); }, 4000); })]);
+    var n = new AudioWorkletNode(audio, 'ring', {numberOfInputs:0, outputChannelCount:[2], processorOptions:{buffer:M.wasmMemory.buffer, ptr:M._soundRing(), frames:0x8000, rate:44100}});
+    n.onprocessorerror = function(){ add('ERROR 音の処理が止まった'); }; n.connect(audio.destination); soundRing.on = true; return true;
+  } catch(e) { add('音の専用スレッドは使えない: ' + e.message); return false; }
+}
+function soundInfo(){ if (!soundRing.on) return ''; var a = new Uint32Array(M.wasmMemory.buffer, M._soundRing(), 4); return ' / 途切れ ' + a[2] + '回 / 貯め ' + Math.round(a[3] / 44.1) + 'ms'; }
 function gone(){ lost = true; add('ERROR 画面の描画が切れた'); $('load').textContent = '画面の描画が切れました。\n「記録」を送ってから、開き直してください。'; }
 $('outputCanvas').addEventListener('webglcontextlost', gone);
 async function start(f, isTest){
@@ -88,7 +98,7 @@ async function start(f, isTest){
       getFileSize:function(){ return this.f.size; }, isDone:function(){ return this.d; }, setFile:function(x){ this.f = x; } };
     var own = await workerGL(); add('描画: ' + (own ? '専用スレッド' : '従来')); M.ccall('initVm', '', ['number'], [own ? 1 : 0]);
     for (var w = 0; !M._gsReady(); w++) { if (w > 600) throw new Error('描画の準備が終わりませんでした'); await new Promise(function(r){ setTimeout(r, 50); }); }
-    M._initVm2();
+    var ring = await soundRing(); add('音: ' + (ring ? '専用スレッド' : '従来')); M._initVm2(ring ? 1 : 0);
     step(isTest ? 'テスト用プログラムの起動' : 'ゲームの起動');
     if (isTest) { M.FS.writeFile('/test.elf', new Uint8Array(await f.arrayBuffer())); M.bootElf('/test.elf'); }
     else { await cardLoad(); M.discImageDevice.setFile(f); M.bootDiscImage('game.' + (/\.(chd|cso|isz)$/i.exec(f.name) || [0, 'iso'])[1].toLowerCase()); }
@@ -190,7 +200,7 @@ function perf(){
 function report(){
   var a = hist.map(function(h){ return h.f; }), av = function(x){ return x.length ? (x.reduce(function(p, q){ return p + q; }, 0) / x.length).toFixed(1) : '-'; }, d = M && M.discImageDevice, id = ''; try { id = M.getDiscId(); } catch(e) {}
   var per = []; for (var i = 0; i < a.length; i += 10) per.push(av(a.slice(i, i + 10)));
-  return ['PS2お試し ' + VER + ' の記録', 'ファイル: ' + (file ? file.name + ' / ' + (file.size / 1048576).toFixed(0) + ' MB' : '-') + ' / ' + id, '経過: ' + (t0 ? Math.round((Date.now() - t0) / 1000) : 0) + '秒', '速さ: 直近10秒の平均 ' + av(a.slice(-10)) + ' / 全体 ' + av(a) + ' コマ/秒', '10秒ごと: ' + per.slice(-60).join(' '), '1コマの描画: ' + av(hist.slice(-10).map(function(h){ return h.d; })), '表示した絵: ' + shown + '枚 / メモリ: ' + (M && M.wasmMemory ? Math.round(M.wasmMemory.buffer.byteLength / 1048576) + 'MB' : '-') + (stage ? ' / 止まっている場所: ' + stage : ''), 'ディスク読み込み: ' + (d ? d.reads + '回 / ' + (d.bytes / 1048576).toFixed(1) + ' MB' : '-'), '音: ' + (audio ? audio.state + (dead() ? '(止まっている)' : '') : 'なし'), '分離: ' + window.crossOriginIsolated + ' / コア数: ' + navigator.hardwareConcurrency, '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight].concat(perf(), ['', '--- エミュレーターの記録 ---'], log.slice(0, 40).concat(log.length > 80 ? [{t:'…', n:1}] : [], log.slice(Math.max(40, log.length - 40))).map(function(l){ return l.t + (l.n > 1 ? ' (x' + l.n + ')' : ''); })).join('\n');
+  return ['PS2お試し ' + VER + ' の記録', 'ファイル: ' + (file ? file.name + ' / ' + (file.size / 1048576).toFixed(0) + ' MB' : '-') + ' / ' + id, '経過: ' + (t0 ? Math.round((Date.now() - t0) / 1000) : 0) + '秒', '速さ: 直近10秒の平均 ' + av(a.slice(-10)) + ' / 全体 ' + av(a) + ' コマ/秒', '10秒ごと: ' + per.slice(-60).join(' '), '1コマの描画: ' + av(hist.slice(-10).map(function(h){ return h.d; })), '表示した絵: ' + shown + '枚 / メモリ: ' + (M && M.wasmMemory ? Math.round(M.wasmMemory.buffer.byteLength / 1048576) + 'MB' : '-') + (stage ? ' / 止まっている場所: ' + stage : ''), 'ディスク読み込み: ' + (d ? d.reads + '回 / ' + (d.bytes / 1048576).toFixed(1) + ' MB' : '-'), '音: ' + (audio ? audio.state + (dead() ? '(止まっている)' : '') + soundInfo() : 'なし'), '分離: ' + window.crossOriginIsolated + ' / コア数: ' + navigator.hardwareConcurrency, '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight].concat(perf(), ['', '--- エミュレーターの記録 ---'], log.slice(0, 40).concat(log.length > 80 ? [{t:'…', n:1}] : [], log.slice(Math.max(40, log.length - 40))).map(function(l){ return l.t + (l.n > 1 ? ' (x' + l.n + ')' : ''); })).join('\n');
 }
 // 画面がおかしいとき用: 画像メモリと描画命令を0.5秒ぶん記録して、1つのzipで保存する
 var CRC = (function(){ var t = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();

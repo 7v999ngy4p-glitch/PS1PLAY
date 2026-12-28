@@ -397,27 +397,65 @@ index 0000000..0efed60
 +	}
 +}
 diff --git a/Source/FrameLimiter.cpp b/Source/FrameLimiter.cpp
-index 0d050fa..0622157 100644
+index 0d050fa..8be8d53 100644
 --- a/Source/FrameLimiter.cpp
 +++ b/Source/FrameLimiter.cpp
-@@ -65,7 +65,15 @@ void CFrameLimiter::EndFrame()
- 		auto targetTime = currentTime + delay;
- 		while(currentTime < targetTime)
- 		{
+@@ -33,6 +33,32 @@ void CFrameLimiter::EndFrame()
+ {
+ 	assert(m_frameStarted);
+ 
 +#ifdef __EMSCRIPTEN__
++	//Deadlines follow each other at a fixed interval, so time lost in a frame (or by sleeping for too long)
++	//is recovered by the next ones. Otherwise the game always runs a bit slow and there's not enough sound.
++	if(m_minFrameDuration.count() != 0)
++	{
++		auto now = std::chrono::high_resolution_clock::now();
++		m_deadline += m_minFrameDuration;
++		if((now > (m_deadline + std::chrono::milliseconds(250))) || (m_deadline > (now + std::chrono::milliseconds(250))))
++		{
++			//Too far (paused, loading), start over
++			m_deadline = now;
++		}
++		while(now < m_deadline)
++		{
 +			//Short sleeps can last several milliseconds in a browser, so only sleep when there's enough time left
-+			if((targetTime - currentTime) > std::chrono::microseconds(2500))
++			if((m_deadline - now) > std::chrono::microseconds(2500))
 +			{
 +				std::this_thread::sleep_for(std::chrono::microseconds(500));
 +			}
-+#else
- 			std::this_thread::sleep_for(std::chrono::microseconds(250));
++			now = std::chrono::high_resolution_clock::now();
++		}
++	}
++	m_frameStarted = false;
++	return;
 +#endif
- 			currentTime = std::chrono::high_resolution_clock::now();
++
+ 	//Add current frame time to array
+ 	{
+ 		auto currentFrameTime = std::chrono::high_resolution_clock::now();
+@@ -59,7 +85,7 @@ void CFrameLimiter::EndFrame()
+ 			SetWaitableTimer(m_timer, &ft, 0, NULL, NULL, 0);
+ 			WaitForSingleObject(m_timer, INFINITE);
  		}
- #else
+-#elif defined(__APPLE__) || defined(__EMSCRIPTEN__)
++#elif defined(__APPLE__)
+ 		//Sleeping for the whole delay on some platforms doesn't provide a good enough resolution
+ 		auto currentTime = std::chrono::high_resolution_clock::now();
+ 		auto targetTime = currentTime + delay;
+diff --git a/Source/FrameLimiter.h b/Source/FrameLimiter.h
+index 36e8b93..6f6f903 100644
+--- a/Source/FrameLimiter.h
++++ b/Source/FrameLimiter.h
+@@ -32,6 +32,7 @@ private:
+ 	std::chrono::microseconds m_minFrameDuration = std::chrono::microseconds(0);
+ 	bool m_frameStarted = false;
+ 	TimePoint m_lastFrameTime;
++	TimePoint m_deadline;
+ 
+ #ifdef _WIN32
+ 	HANDLE m_timer = 0;
 diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
-index 2fb630f..1c70f9a 100644
+index 2fb630f..dcee804 100644
 --- a/Source/GenericMipsExecutor.h
 +++ b/Source/GenericMipsExecutor.h
 @@ -7,6 +7,13 @@
@@ -457,7 +495,7 @@ index 2fb630f..1c70f9a 100644
  			block->Execute();
  		}
  		m_context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;
-@@ -86,8 +109,82 @@ public:
+@@ -86,8 +109,86 @@ public:
  		return m_blockLookup.FindBlockAt(address);
  	}
  
@@ -480,16 +518,20 @@ index 2fb630f..1c70f9a 100644
 +	//Compiles some of the code that is likely to run soon. Returns false if there's nothing to do.
 +	bool CompileAhead(uint32 rangeBegin, uint32 rangeEnd) override
 +	{
-+		if(m_aheadCount >= AHEAD_TOTAL) return false;
 +		rangeEnd = std::min(rangeEnd, m_maxAddress);
 +		m_codeLimit = rangeEnd;
 +		while(1)
 +		{
 +			uint32 address = 0;
++			bool isSeed = (m_seedIndex < CodeProfile::g_seedCount);
 +			if(m_seedIndex < CodeProfile::g_seedCount)
 +			{
 +				//Places known to be used from the last time this was played
 +				address = CodeProfile::g_seeds[m_seedIndex++];
++			}
++			else if(m_aheadCount >= AHEAD_TOTAL)
++			{
++				return false;
 +			}
 +			else if(!m_nearQueue.empty())
 +			{
@@ -513,7 +555,7 @@ index 2fb630f..1c70f9a 100644
 +			//Only code that came with the executable, other places could still be waiting for theirs
 +			if((address < rangeBegin) || (address >= rangeEnd) || (address & 3) || HasBlockAt(address)) continue;
 +			if(!LooksLikeCode(address)) continue;
-+			m_aheadCount++;
++			if(!isSeed) m_aheadCount++;
 +			m_compilingAhead = true;
 +			PartitionFunction(address);
 +			m_compilingAhead = false;
@@ -540,7 +582,7 @@ index 2fb630f..1c70f9a 100644
  		m_blockLookup.Clear();
  		m_blocks.clear();
  		m_blockOutLinks.clear();
-@@ -127,6 +224,192 @@ public:
+@@ -127,6 +228,192 @@ public:
  protected:
  	typedef std::unordered_set<BasicBlockPtr> BlockStore;
  
@@ -733,7 +775,7 @@ index 2fb630f..1c70f9a 100644
  	bool HasBlockAt(uint32 address) const
  	{
  		auto block = m_blockLookup.FindBlockAt(address);
-@@ -137,7 +420,19 @@ protected:
+@@ -137,7 +424,19 @@ protected:
  	{
  		assert(!HasBlockAt(start));
  		auto block = BlockFactory(m_context, start, end);
@@ -753,7 +795,7 @@ index 2fb630f..1c70f9a 100644
  		m_blockLookup.AddBlock(block.get());
  		m_blocks.insert(std::move(block));
  	}
-@@ -245,6 +540,20 @@ protected:
+@@ -245,6 +544,20 @@ protected:
  		assert(endAddress <= m_maxAddress);
  		CreateBlock(startAddress, endAddress);
  		auto block = FindBlockStartingAt(startAddress);
@@ -774,7 +816,7 @@ index 2fb630f..1c70f9a 100644
  		if(block->GetRecycleCount() < RECYCLE_NOLINK_THRESHOLD)
  		{
  			SetupBlockLinks(startAddress, endAddress, branchAddress);
-@@ -277,6 +586,9 @@ protected:
+@@ -277,6 +590,9 @@ protected:
  		uint32 scanStart = static_cast<uint32>(std::max<int64>(0, static_cast<uint64>(start) - MAX_BLOCK_SIZE));
  		uint32 scanEnd = end;
  		assert(scanEnd > scanStart);
@@ -4636,6 +4678,19 @@ index 7a805ae..77739ec 100644
  		uint32 areaPageCount = GetPageCount();
  
  		for(unsigned int i = 0; i < pageCount; i++)
+diff --git a/Source/sound/SH_OpenAL/SH_OpenAL.cpp b/Source/sound/SH_OpenAL/SH_OpenAL.cpp
+index b134e53..64f75c4 100644
+--- a/Source/sound/SH_OpenAL/SH_OpenAL.cpp
++++ b/Source/sound/SH_OpenAL/SH_OpenAL.cpp
+@@ -76,6 +76,8 @@ void CSH_OpenAL::Write(int16* samples, unsigned int sampleCount, unsigned int sa
+ {
+ 	assert(m_availableBuffers.size() != 0);
+ 	if(m_availableBuffers.size() == 0) return;
++	//Playing a stopped source restarts from the first queued buffer, get rid of the ones that were already heard
++	if(m_source.GetState() == AL_STOPPED) RecycleBuffers();
+ 	ALuint buffer = *m_availableBuffers.begin();
+ 	m_availableBuffers.pop_front();
+ 
 diff --git a/Source/ui_js/CMakeLists.txt b/Source/ui_js/CMakeLists.txt
 index cf3518e..606b798 100644
 --- a/Source/ui_js/CMakeLists.txt
@@ -4738,10 +4793,10 @@ index 68eb2cc..997eb19 100644
 +	bool m_ownContext = false;
  };
 diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
-index 999e24c..da156c0 100644
+index 999e24c..7707e72 100644
 --- a/Source/ui_js/Main.cpp
 +++ b/Source/ui_js/Main.cpp
-@@ -1,4 +1,8 @@
+@@ -1,8 +1,14 @@
  #include <cstdio>
 +#include <atomic>
 +#include "PerfStats.h"
@@ -4750,7 +4805,13 @@ index 999e24c..da156c0 100644
  #include <emscripten/bind.h>
  #include "Ps2VmJs.h"
  #include "GSH_OpenGLJs.h"
-@@ -13,6 +17,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
+ #include "sound/SH_OpenAL/SH_OpenALProxy.h"
++#include "SH_Ring.h"
++#include "PS2VM_Preferences.h"
+ #include "input/PH_GenericInput.h"
+ #include "InputProviderEmscripten.h"
+ #include "ui_shared/StatsManager.h"
+@@ -13,6 +19,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
  EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_context = 0;
  std::shared_ptr<CInputProviderEmscripten> g_inputProvider;
  CSH_OpenAL* g_soundHandler = nullptr;
@@ -4758,7 +4819,7 @@ index 999e24c..da156c0 100644
  
  int main(int argc, const char** argv)
  {
-@@ -38,19 +43,37 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
+@@ -38,19 +45,39 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
  	return true;
  }
  
@@ -4793,12 +4854,29 @@ index 999e24c..da156c0 100644
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE int gsReady() { return g_gsReady ? 1 : 0; }
 +
-+extern "C" EMSCRIPTEN_KEEPALIVE void initVm2()
++extern "C" EMSCRIPTEN_KEEPALIVE uint8* soundRing() { return reinterpret_cast<uint8*>(&g_soundRing); }
++
++extern "C" EMSCRIPTEN_KEEPALIVE void initVm2(int useSoundRing)
 +{
  
  	{
  		//Size here needs to match the size of the canvas in HTML file.
-@@ -139,10 +162,69 @@ void clearStats()
+@@ -103,6 +130,14 @@ extern "C" void initVm()
+ 		                                       CInputProviderEmscripten::MakeBindingTarget("KeyK"));
+ 	}
+ 
++	if(useSoundRing)
++	{
++		//Small blocks (about 10ms), the ring buffer already takes care of irregularities
++		CAppConfig::GetInstance().SetPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, 10);
++		g_virtualMachine->ReloadSpuBlockCount();
++		g_virtualMachine->CreateSoundHandler([]() { return new CSH_Ring(); });
++	}
++	else
+ 	{
+ 		g_soundHandler = new CSH_OpenAL();
+ 		g_virtualMachine->CreateSoundHandler(CSH_OpenALProxy::GetFactoryFunction(g_soundHandler));
+@@ -139,10 +174,69 @@ void clearStats()
  	CStatsManager::GetInstance().ClearStats();
  }
  
@@ -4868,6 +4946,50 @@ index 999e24c..da156c0 100644
  	function("bootElf", &bootElf);
  	function("bootDiscImage", &bootDiscImage);
  	function("getFrames", &getFrames);
+diff --git a/Source/ui_js/SH_Ring.h b/Source/ui_js/SH_Ring.h
+new file mode 100644
+index 0000000..ab991da
+--- /dev/null
++++ b/Source/ui_js/SH_Ring.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include "sound/SoundHandler.h"
++
++//Sound goes to a ring buffer in shared memory, read directly by an AudioWorklet (audio.js in the web page)
++struct SOUND_RING
++{
++	enum { FRAMES = 0x8000 };
++	std::atomic<uint32> writePos; //in frames, never wraps by itself
++	std::atomic<uint32> readPos;
++	uint32 underruns;
++	uint32 level;
++	int16 samples[FRAMES * 2];
++};
++inline SOUND_RING g_soundRing = {};
++
++class CSH_Ring : public CSoundHandler
++{
++public:
++	void Reset() override {}
++	bool HasFreeBuffers() override { return true; }
++	void RecycleBuffers() override {}
++	void Write(int16* samples, unsigned int sampleCount, unsigned int) override
++	{
++		uint32 pos = g_soundRing.writePos;
++		uint32 frames = sampleCount / 2;
++		//Nobody's listening (sound is blocked by the browser): drop
++		if((pos - g_soundRing.readPos + frames) > SOUND_RING::FRAMES) return;
++		for(uint32 i = 0; i < frames; i++)
++		{
++			uint32 index = (pos + i) % SOUND_RING::FRAMES;
++			g_soundRing.samples[index * 2 + 0] = samples[i * 2 + 0];
++			g_soundRing.samples[index * 2 + 1] = samples[i * 2 + 1];
++		}
++		g_soundRing.writePos = pos + frames;
++	}
++};
 diff --git a/deps/CodeGen/CMakeLists.txt b/deps/CodeGen/CMakeLists.txt
 index 836114a..bb0cddf 100644
 --- a/deps/CodeGen/CMakeLists.txt
