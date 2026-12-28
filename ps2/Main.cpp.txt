@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <atomic>
+#include "PerfStats.h"
 #include <thread>
 #include <emscripten/bind.h>
 #include "Ps2VmJs.h"
@@ -179,6 +180,20 @@ extern "C" EMSCRIPTEN_KEEPALIVE int captureState()
 }
 extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMachine->GetGSHandler()->GetCapture().data(); }
 extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
+
+extern "C" EMSCRIPTEN_KEEPALIVE const double* perfData() { return reinterpret_cast<const double*>(&PerfStats::g_data); }
+
+//1: working, 2: done, 3: failed
+static std::atomic<int> g_stateStatus{0};
+extern "C" EMSCRIPTEN_KEEPALIVE int stateStatus() { return g_stateStatus; }
+extern "C" EMSCRIPTEN_KEEPALIVE void stateRun(int load)
+{
+	g_stateStatus = 1;
+	std::thread([load]() {
+		auto result = load ? g_virtualMachine->LoadState("/work/state.zip") : g_virtualMachine->SaveState("/work/state.zip");
+		g_stateStatus = result.get() ? 2 : 3;
+	}).detach();
+}
 
 static std::vector<uint8> g_replay;
 static std::atomic<int> g_replayDone{0};

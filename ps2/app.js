@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作5', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作6', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -42,9 +42,18 @@ $('in').onchange = function(e){ choose(e.target.files[0]); };
 function choose(f){
   if (!f) return;
   var ok = /\.(iso|chd|cso|isz|bin|img|dat)$/i.test(f.name); file = ok ? f : null; $('go').disabled = !ok;
+  $('cont').hidden = true; if (ok) findCont(f);
   $('file').textContent = ok ? f.name + ' / ' + (f.size / 1073741824).toFixed(2) + ' GB' : 'この種類のファイルは使えません。.iso を選んでください(zipは展開してから)。';
 }
 $('go').onclick = function(){ start(file, false); };
+// 同じISOのセーブがあれば、いちばん新しいものから始められるようにする
+async function findCont(f){
+  try {
+    var keys = (await db('readonly', function(s){ return s.getAllKeys(); })).filter(function(k){ return /^st:/.test(k); }), best = null;
+    for (var i = 0; i < keys.length; i++) { var v = await db('readonly', function(s){ return s.get(keys[i]); }); if (v.f === f.name + '|' + f.size && (!best || v.t > best.t)) best = {t:v.t, k:keys[i]}; }
+    if (best && file === f) { $('cont').hidden = false; $('cont').textContent = '続きから(' + new Date(best.t).toLocaleString('ja-JP', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'}) + ' のセーブ)'; $('cont').onclick = function(){ resume = best.k; start(file, false); }; }
+  } catch(e) {}
+}
 $('test').onclick = async function(){ unlock(); $('test').disabled = true; try { var r = await fetch('test.elf'); if (!r.ok) throw 0; start(new File([await r.blob()], 'test.elf'), true); } catch(e) { $('msg').textContent = 'テスト用プログラムを読み込めませんでした。'; $('test').disabled = false; } };
 function step(m){ stage = m; add('段階: ' + m); $('load').textContent = m + '…'; }
 function fail(e){ var m = String(e && e.message || e); add('ERROR ' + m); $('load').textContent = '起動できませんでした。\n止まった場所: ' + stage + '\n' + m.slice(0, 200) + '\n\n左上の「記録」を送ってください。'; }
@@ -73,14 +82,16 @@ async function start(f, isTest){
     step('画面と音の準備');
     M.FS.mkdir('/work');
     M.discImageDevice = { f:null, d:false, reads:0, bytes:0,
-      read:function(ptr, off, n){ var s = this; s.d = false; s.reads++; s.bytes += n; s.f.slice(off, off + n).arrayBuffer().then(function(b){ new Uint8Array(M.wasmMemory.buffer).set(new Uint8Array(b), ptr); s.d = true; }, function(e){ add('ERROR ディスク読み込み ' + e.message); $('load').textContent = 'ISOを読めなくなりました。\nファイルのある場所(SDカードなど)を確認してください。'; }); },
+      // flag: 1=読み込み中 2=完了 3=失敗。書き終えたら、待っているエミュレーターを起こす
+      read:function(ptr, off, n, flag){ var s = this; s.reads++; s.bytes += n; var end = function(v){ var h = new Int32Array(M.wasmMemory.buffer); Atomics.store(h, flag >> 2, v); Atomics.notify(h, flag >> 2); };
+        var go = function(left){ s.f.slice(off, off + n).arrayBuffer().then(function(b){ new Uint8Array(M.wasmMemory.buffer).set(new Uint8Array(b), ptr); end(2); }, function(e){ if (left) return setTimeout(function(){ go(left - 1); }, 300); add('ERROR ディスク読み込み ' + e.message); $('load').textContent = 'ISOを読めなくなりました。\nファイルのある場所(SDカードなど)を確認してください。'; end(3); }); }; go(3); },
       getFileSize:function(){ return this.f.size; }, isDone:function(){ return this.d; }, setFile:function(x){ this.f = x; } };
     var own = await workerGL(); add('描画: ' + (own ? '専用スレッド' : '従来')); M.ccall('initVm', '', ['number'], [own ? 1 : 0]);
     for (var w = 0; !M._gsReady(); w++) { if (w > 600) throw new Error('描画の準備が終わりませんでした'); await new Promise(function(r){ setTimeout(r, 50); }); }
     M._initVm2();
     step(isTest ? 'テスト用プログラムの起動' : 'ゲームの起動');
     if (isTest) { M.FS.writeFile('/test.elf', new Uint8Array(await f.arrayBuffer())); M.bootElf('/test.elf'); }
-    else { M.discImageDevice.setFile(f); M.bootDiscImage('game.' + (/\.(chd|cso|isz)$/i.exec(f.name) || [0, 'iso'])[1].toLowerCase()); }
+    else { await cardLoad(); M.discImageDevice.setFile(f); M.bootDiscImage('game.' + (/\.(chd|cso|isz)$/i.exec(f.name) || [0, 'iso'])[1].toLowerCase()); }
     t0 = Date.now(); setInterval(tick, 1000);
   } catch(e) { fail(e); }
 }
@@ -92,15 +103,77 @@ function tick(){
   if (f && stage && !lost) { stage = ''; $('load').textContent = ''; }
   if (stage && Date.now() - t0 > 15000 && !/ERROR/.test(log.map(function(l){ return l.t; }).join())) $('load').textContent = stage + '…\n時間がかかっています。1分たっても変わらなければ、\n左上の「記録」を送ってください。';
   $('fps').textContent = fps.toFixed(0) + ' コマ/秒'; $('snd').hidden = !dead();
+  if (!testing && f) { cardWatch(); if (resume && Date.now() - t0 > 2000) { var k = resume; resume = null; stateLoad(k); } }
 }
 $('snd').onclick = unlock;
-$('back').onclick = function(){ if (testing || confirm('終わりますか?(セーブはできません)')) location.reload(); };
+$('back').onclick = function(){ if (testing || confirm('終わりますか?\nセーブしていないところは消えます。')) location.reload(); };
+
+// ---------- セーブ ----------
+var resume = null, busy = false, CARD = '/home/web_user/.local/share/Play Data Files/vfs/', cardSig = '', cardLast = '';
+function db(mode, fn){
+  return new Promise(function(ok, ng){
+    var q = indexedDB.open('ps2trial', 1); q.onupgradeneeded = function(){ q.result.createObjectStore('s'); }; q.onerror = function(){ ng(q.error); };
+    q.onsuccess = function(){ var d = q.result, t = d.transaction('s', mode), x = fn(t.objectStore('s')); t.oncomplete = function(){ d.close(); ok(x && x.result); }; t.onerror = t.onabort = function(){ d.close(); ng(t.error || new Error('保存できませんでした')); }; };
+  });
+}
+// ゲーム内のセーブ(メモリーカード)を端末に残す
+function cardFiles(){
+  var o = []; (function w(d, r){ M.FS.readdir(d).forEach(function(n){ if (n === '.' || n === '..') return; var p = d + '/' + n, s = M.FS.stat(p); if (M.FS.isDir(s.mode)) { o.push({p:r + n, dir:1}); w(p, r + n + '/'); } else o.push({p:r + n, size:s.size, t:+s.mtime}); }); })(CARD + 'mc0', '');
+  return o;
+}
+async function cardLoad(){
+  try { var c = await db('readonly', function(s){ return s.get('card'); }); if (c) { M.FS.mkdirTree(CARD + 'mc0'); c.forEach(function(f){ if (f.dir) M.FS.mkdirTree(CARD + 'mc0/' + f.p); else M.FS.writeFile(CARD + 'mc0/' + f.p, f.data); }); } cardSig = cardLast = JSON.stringify(cardFiles()); } catch(e) { add('ERROR メモリーカード ' + e.message); }
+}
+async function cardWatch(){
+  try {
+    var l = cardFiles(), g = JSON.stringify(l); if (g !== cardLast) { cardLast = g; return; } if (g === cardSig) return; cardSig = g; // 書き終わって落ち着いてから
+    l.forEach(function(f){ if (!f.dir) f.data = M.FS.readFile(CARD + 'mc0/' + f.p); }); await db('readwrite', function(s){ return s.put(l, 'card'); }); add('ゲーム内のセーブを端末に保存した'); toast('ゲーム内のセーブを保存しました');
+  } catch(e) { cardSig = ''; add('ERROR メモリーカード ' + e.message); }
+}
+function toast(m){ var t = $('toast'); t.textContent = m; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(function(){ t.hidden = true; }, 2500); }
+async function runState(load){ M._stateRun(load); while (M._stateStatus() === 1) await new Promise(function(r){ setTimeout(r, 30); }); if (M._stateStatus() !== 2) throw new Error(load ? '読み込めませんでした' : '保存できませんでした'); }
+function shot(w){ return new Promise(function(r){ var c = document.createElement('canvas'), o = $('outputCanvas'); c.width = w || o.width; c.height = c.width * 3 / 4; c.getContext('2d').drawImage(o, 0, 0, c.width, c.height); c.toBlob(r, w ? 'image/jpeg' : 'image/png', .8); }); }
+function gameId(){ return (M && M.getDiscId() || '').replace(/;.*/, '') || 'game'; }
+async function stateSave(slot){
+  if (busy) return; busy = true; toast('セーブしています…');
+  try { var pic = await shot(240); await runState(0); var d = M.FS.readFile('/work/state.zip'), id = gameId(); M.FS.unlink('/work/state.zip');
+    await db('readwrite', function(s){ s.put({data:d.buffer, pic:pic, t:Date.now(), v:VER, f:file.name + '|' + file.size}, 'st:' + id + ':' + slot); }); if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); toast('セーブしました'); add('セーブ ' + slot + ' ' + (d.length / 1048576).toFixed(1) + 'MB');
+  } catch(e) { add('ERROR セーブ ' + (e.message || e)); toast('セーブできませんでした'); }
+  busy = false;
+}
+async function stateLoad(key){
+  if (busy) return; busy = true; toast('ロードしています…');
+  try { var v = await db('readonly', function(s){ return s.get(key); }); if (!v) throw new Error('セーブがありません'); M.FS.writeFile('/work/state.zip', new Uint8Array(v.data)); await runState(1); toast('ロードしました'); }
+  catch(e) { add('ERROR ロード ' + (e.message || e)); toast('ロードできませんでした'); }
+  try { M.FS.unlink('/work/state.zip'); } catch(e) {}
+  busy = false;
+}
+async function drawSlots(){
+  var box = $('slots'), id = gameId(); box.textContent = '';
+  for (var n = 1; n <= 4; n++) await (async function(n){
+    var key = 'st:' + id + ':' + n, v = await db('readonly', function(s){ return s.get(key); }).catch(function(){}), d = document.createElement('div'); d.className = 'slot';
+    var im = document.createElement(v ? 'img' : 'div'); im.className = 'pic'; if (v) { im.src = URL.createObjectURL(v.pic); im.alt = ''; }
+    var t = document.createElement('div'); t.textContent = n + '. ' + (v ? new Date(v.t).toLocaleString('ja-JP', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'}) : '空き');
+    var a = document.createElement('button'); a.textContent = 'セーブ'; a.onclick = async function(){ if (v && !confirm(n + '番のセーブに上書きしますか?')) return; $('save').hidden = true; await stateSave(n); };
+    var b = document.createElement('button'); b.textContent = 'ロード'; b.disabled = !v; b.onclick = function(){ if (!confirm(n + '番のセーブから始めますか?\n今の続きは消えます。')) return; $('save').hidden = true; stateLoad(key); };
+    d.append(im, t, a, b); box.append(d);
+  })(n);
+}
+$('sv').onclick = function(){ if (testing || !t0 || busy) return; drawSlots(); $('save').hidden = false; }; $('svc').onclick = function(){ $('save').hidden = true; };
+
+// ---------- カクつきの内訳 ----------
+function perf(){
+  if (!M || !M._perfData) return []; var h = new Float64Array(M.wasmMemory.buffer), p = M._perfData() >> 3, N = ['ゲーム計算', '周辺計算', '音', '描画待ち', '余り', 'ディスク待ち', '変換'], sec = Math.max(1, (Date.now() - t0) / 1000), out = [];
+  out.push('1秒あたり(ミリ秒): ' + N.map(function(n, i){ return n + ' ' + (h[p + i] / sec).toFixed(0); }).join(' / ') + ' / 変換した数 ' + h[p + 7] + ' / ディスク待ち ' + h[p + 8] + '回');
+  var c = h[p + 9]; out.push('カクついた回数: ' + c); for (var k = Math.max(0, c - 32); k < c; k++) { var q = p + 10 + (k % 32) * 11; out.push('  ' + h[q + 1].toFixed(0) + 'ms: ' + N.map(function(n, i){ return [n, h[q + 4 + i]]; }).filter(function(x){ return x[1] >= 2; }).map(function(x){ return x[0] + x[1].toFixed(0); }).join(' ') + (h[q + 2] ? ' (変換' + h[q + 2] + '個)' : '') + (h[q + 3] ? ' (ディスク' + h[q + 3] + '回)' : '')); }
+  return out;
+}
 
 // ---------- 記録 ----------
 function report(){
   var a = hist.map(function(h){ return h.f; }), av = function(x){ return x.length ? (x.reduce(function(p, q){ return p + q; }, 0) / x.length).toFixed(1) : '-'; }, d = M && M.discImageDevice, id = ''; try { id = M.getDiscId(); } catch(e) {}
   var per = []; for (var i = 0; i < a.length; i += 10) per.push(av(a.slice(i, i + 10)));
-  return ['PS2お試し ' + VER + ' の記録', 'ファイル: ' + (file ? file.name + ' / ' + (file.size / 1048576).toFixed(0) + ' MB' : '-') + ' / ' + id, '経過: ' + (t0 ? Math.round((Date.now() - t0) / 1000) : 0) + '秒', '速さ: 直近10秒の平均 ' + av(a.slice(-10)) + ' / 全体 ' + av(a) + ' コマ/秒', '10秒ごと: ' + per.slice(-60).join(' '), '1コマの描画: ' + av(hist.slice(-10).map(function(h){ return h.d; })), '表示した絵: ' + shown + '枚 / メモリ: ' + (M && M.wasmMemory ? Math.round(M.wasmMemory.buffer.byteLength / 1048576) + 'MB' : '-') + (stage ? ' / 止まっている場所: ' + stage : ''), 'ディスク読み込み: ' + (d ? d.reads + '回 / ' + (d.bytes / 1048576).toFixed(1) + ' MB' : '-'), '音: ' + (audio ? audio.state + (dead() ? '(止まっている)' : '') : 'なし'), '分離: ' + window.crossOriginIsolated + ' / コア数: ' + navigator.hardwareConcurrency, '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight, '', '--- エミュレーターの記録 ---'].concat(log.slice(0, 40).concat(log.length > 80 ? [{t:'…', n:1}] : [], log.slice(Math.max(40, log.length - 40))).map(function(l){ return l.t + (l.n > 1 ? ' (x' + l.n + ')' : ''); })).join('\n');
+  return ['PS2お試し ' + VER + ' の記録', 'ファイル: ' + (file ? file.name + ' / ' + (file.size / 1048576).toFixed(0) + ' MB' : '-') + ' / ' + id, '経過: ' + (t0 ? Math.round((Date.now() - t0) / 1000) : 0) + '秒', '速さ: 直近10秒の平均 ' + av(a.slice(-10)) + ' / 全体 ' + av(a) + ' コマ/秒', '10秒ごと: ' + per.slice(-60).join(' '), '1コマの描画: ' + av(hist.slice(-10).map(function(h){ return h.d; })), '表示した絵: ' + shown + '枚 / メモリ: ' + (M && M.wasmMemory ? Math.round(M.wasmMemory.buffer.byteLength / 1048576) + 'MB' : '-') + (stage ? ' / 止まっている場所: ' + stage : ''), 'ディスク読み込み: ' + (d ? d.reads + '回 / ' + (d.bytes / 1048576).toFixed(1) + ' MB' : '-'), '音: ' + (audio ? audio.state + (dead() ? '(止まっている)' : '') : 'なし'), '分離: ' + window.crossOriginIsolated + ' / コア数: ' + navigator.hardwareConcurrency, '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight].concat(perf(), ['', '--- エミュレーターの記録 ---'], log.slice(0, 40).concat(log.length > 80 ? [{t:'…', n:1}] : [], log.slice(Math.max(40, log.length - 40))).map(function(l){ return l.t + (l.n > 1 ? ' (x' + l.n + ')' : ''); })).join('\n');
 }
 // 画面がおかしいとき用: 画像メモリと描画命令を0.5秒ぶん記録して、1つのzipで保存する
 var CRC = (function(){ var t = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -124,7 +197,8 @@ $('cap').onclick = async function(){
     for (i = 0; M._captureState() !== 2; i++) { if (i > 200) throw new Error('記録が終わらない'); await new Promise(function(r){ setTimeout(r, 50); }); }
     var p = M._captureData(), data = new Uint8Array(M.wasmMemory.buffer).slice(p, p + M._captureSize());
     var pic = await new Promise(function(r){ var c = document.createElement('canvas'), o = $('outputCanvas'); c.width = o.width; c.height = o.height; c.getContext('2d').drawImage(o, 0, 0); c.toBlob(r); });
-    var out = await zip([{name:'gs.bin', data:data}, {name:'screen.png', data:new Uint8Array(await pic.arrayBuffer())}, {name:'log.txt', data:new TextEncoder().encode(report())}]);
+    var st = null; if (!testing && !busy) { busy = true; try { await runState(0); st = M.FS.readFile('/work/state.zip'); M.FS.unlink('/work/state.zip'); } finally { busy = false; } }
+    var out = await zip((st ? [{name:'state.zip', data:st}] : []).concat([{name:'gs.bin', data:data}, {name:'screen.png', data:new Uint8Array(await pic.arrayBuffer())}, {name:'log.txt', data:new TextEncoder().encode(report())}]));
     var a = document.createElement('a'); a.href = URL.createObjectURL(out); a.download = 'ps2-gamen.zip'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function(){ URL.revokeObjectURL(a.href); }, 60000);
     b.textContent = '保存した';
   } catch(e) { add('ERROR 画面データ: ' + (e.message || e)); b.textContent = '失敗'; }

@@ -1,5 +1,2315 @@
+diff --git a/Source/BasicBlock.cpp b/Source/BasicBlock.cpp
+index 4c460e6..7a9ddc4 100644
+--- a/Source/BasicBlock.cpp
++++ b/Source/BasicBlock.cpp
+@@ -1,4 +1,5 @@
+ #include "BasicBlock.h"
++#include "PerfStats.h"
+ #include "MemStream.h"
+ #include "offsetof_def.h"
+ #include "MipsJitter.h"
+@@ -76,6 +77,10 @@ void CBasicBlock::SetAotBlockOutputStream(Framework::CStdStream* outputStream)
+ 
+ void CBasicBlock::Compile()
+ {
++	PERF_SCOPE(COMPILE);
++#ifdef __EMSCRIPTEN__
++	PerfStats::g_data.compileCount += 1;
++#endif
+ #ifndef AOT_USE_CACHE
+ 
+ 	Framework::CMemStream stream;
+diff --git a/Source/FrameLimiter.cpp b/Source/FrameLimiter.cpp
+index 0d050fa..0622157 100644
+--- a/Source/FrameLimiter.cpp
++++ b/Source/FrameLimiter.cpp
+@@ -65,7 +65,15 @@ void CFrameLimiter::EndFrame()
+ 		auto targetTime = currentTime + delay;
+ 		while(currentTime < targetTime)
+ 		{
++#ifdef __EMSCRIPTEN__
++			//Short sleeps can last several milliseconds in a browser, so only sleep when there's enough time left
++			if((targetTime - currentTime) > std::chrono::microseconds(2500))
++			{
++				std::this_thread::sleep_for(std::chrono::microseconds(500));
++			}
++#else
+ 			std::this_thread::sleep_for(std::chrono::microseconds(250));
++#endif
+ 			currentTime = std::chrono::high_resolution_clock::now();
+ 		}
+ #else
+diff --git a/Source/Js_DiscImageDeviceStream.cpp b/Source/Js_DiscImageDeviceStream.cpp
+index 71d6051..9db9b0a 100644
+--- a/Source/Js_DiscImageDeviceStream.cpp
++++ b/Source/Js_DiscImageDeviceStream.cpp
+@@ -1,8 +1,29 @@
+ #include "Js_DiscImageDeviceStream.h"
+-#include <stdexcept>
++#include <algorithm>
+ #include <cassert>
++#include <cstring>
++#include <stdexcept>
+ #include <emscripten.h>
+-#include <unistd.h>
++#include <emscripten/threading.h>
++#include "PerfStats.h"
++
++CJsDiscImageDeviceStream::~CJsDiscImageDeviceStream()
++{
++	//The page writes in our buffers
++	for(auto& chunk : m_chunks)
++	{
++		while(chunk->state == 1) emscripten_futex_wait(&chunk->state, 1, 100);
++	}
++}
++
++uint64 CJsDiscImageDeviceStream::GetSize()
++{
++	if(m_size == 0)
++	{
++		m_size = static_cast<uint64>(MAIN_THREAD_EM_ASM_DOUBLE({return Module.discImageDevice.getFileSize()}));
++	}
++	return m_size;
++}
+ 
+ void CJsDiscImageDeviceStream::Seek(int64 position, Framework::STREAM_SEEK_DIRECTION whence)
+ {
+@@ -15,12 +36,8 @@ void CJsDiscImageDeviceStream::Seek(int64 position, Framework::STREAM_SEEK_DIREC
+ 		m_position += position;
+ 		break;
+ 	case Framework::STREAM_SEEK_END:
+-	{
+-		uint32 positionLo = MAIN_THREAD_EM_ASM_INT({return Module.discImageDevice.getFileSize()});
+-		uint32 positionHi = MAIN_THREAD_EM_ASM_INT({return Module.discImageDevice.getFileSize() / 4294967296});
+-		m_position = static_cast<uint64>(positionLo) | (static_cast<uint64>(positionHi) << 32);
+-	}
+-	break;
++		m_position = GetSize();
++		break;
+ 	}
+ }
+ 
+@@ -29,27 +46,90 @@ uint64 CJsDiscImageDeviceStream::Tell()
+ 	return m_position;
+ }
+ 
+-uint64 CJsDiscImageDeviceStream::Read(void* buffer, uint64 size)
++CJsDiscImageDeviceStream::CHUNK* CJsDiscImageDeviceStream::FindChunk(uint64 index)
+ {
+-	if(size == 0) return 0;
++	for(auto& chunk : m_chunks)
++	{
++		if((chunk->index == index) && (chunk->state != 0) && (chunk->state != 3)) return chunk.get();
++	}
++	return nullptr;
++}
++
++CJsDiscImageDeviceStream::CHUNK* CJsDiscImageDeviceStream::RequestChunk(uint64 index)
++{
++	CHUNK* chunk = nullptr;
++	if(m_chunks.size() < CHUNK_COUNT)
++	{
++		m_chunks.push_back(std::make_unique<CHUNK>());
++		chunk = m_chunks.back().get();
++		chunk->data.resize(CHUNK_SIZE);
++	}
++	else
++	{
++		for(auto& candidate : m_chunks)
++		{
++			if(candidate->state == 1) continue;
++			if(!chunk || (candidate->lastUse < chunk->lastUse)) chunk = candidate.get();
++		}
++		if(!chunk) return nullptr;
++	}
++	uint64 position = index * CHUNK_SIZE;
++	uint64 size = std::min<uint64>(CHUNK_SIZE, GetSize() - position);
++	chunk->index = index;
++	chunk->lastUse = ++m_useCounter;
++	chunk->state = 1;
++	MAIN_THREAD_ASYNC_EM_ASM({ Module.discImageDevice.read($0, $1, $2, $3); },
++	                         chunk->data.data(), static_cast<double>(position), static_cast<uint32>(size), &chunk->state);
++	return chunk;
++}
+ 
+-	assert(size <= std::numeric_limits<uint32>::max());
++void CJsDiscImageDeviceStream::WaitChunk(CHUNK* chunk)
++{
++	if(chunk->state != 1) return;
++	PERF_SCOPE(DISC);
++	PerfStats::g_data.discMisses += 1;
++	while(chunk->state == 1) emscripten_futex_wait(&chunk->state, 1, 1000);
++}
+ 
+-	uint32 positionLow = static_cast<uint32>(m_position);
+-	uint32 positionHigh = static_cast<uint32>(m_position >> 32);
++uint64 CJsDiscImageDeviceStream::Read(void* buffer, uint64 size)
++{
++	std::lock_guard lock(m_mutex);
++	uint64 fileSize = GetSize();
++	if(m_position >= fileSize) return 0;
++	size = std::min<uint64>(size, fileSize - m_position);
+ 
+-	MAIN_THREAD_EM_ASM({
+-		let posLow = $1 >>> 0;
+-		let posHigh = $2 >>> 0;
+-		let position = posLow + (posHigh * 4294967296);
+-		Module.discImageDevice.read($0, position, $3);
+-	},
+-	                   buffer, positionLow, positionHigh, static_cast<uint32>(size));
+-	while(!MAIN_THREAD_EM_ASM_INT({return Module.discImageDevice.isDone()}))
++	auto dst = reinterpret_cast<uint8*>(buffer);
++	uint64 remaining = size;
++	while(remaining != 0)
+ 	{
+-		usleep(100);
++		uint64 index = m_position / CHUNK_SIZE;
++		uint64 offset = m_position % CHUNK_SIZE;
++		uint64 count = std::min<uint64>(remaining, CHUNK_SIZE - offset);
++
++		auto chunk = FindChunk(index);
++		if(!chunk) chunk = RequestChunk(index);
++		//Going forward: get the following chunks before they are needed
++		if(index != m_lastChunk)
++		{
++			for(uint64 next = index + 1; (next <= (index + PREFETCH_COUNT)) && ((next * CHUNK_SIZE) < fileSize); next++)
++			{
++				if(!FindChunk(next)) RequestChunk(next);
++			}
++			m_lastChunk = index;
++		}
++		if(!chunk) throw std::runtime_error("No buffer available for disc read.");
++		WaitChunk(chunk);
++		if(chunk->state != 2)
++		{
++			chunk->state = 0;
++			throw std::runtime_error("Failed to read disc image.");
++		}
++		chunk->lastUse = ++m_useCounter;
++		memcpy(dst, chunk->data.data() + offset, count);
++		dst += count;
++		m_position += count;
++		remaining -= count;
+ 	}
+-	m_position += size;
+ 	return size;
+ }
+ 
+@@ -60,7 +140,7 @@ uint64 CJsDiscImageDeviceStream::Write(const void*, uint64)
+ 
+ bool CJsDiscImageDeviceStream::IsEOF()
+ {
+-	throw std::runtime_error("Not supported.");
++	return m_position >= GetSize();
+ }
+ 
+ void CJsDiscImageDeviceStream::Flush()
+diff --git a/Source/Js_DiscImageDeviceStream.h b/Source/Js_DiscImageDeviceStream.h
+index 0702672..00aca04 100644
+--- a/Source/Js_DiscImageDeviceStream.h
++++ b/Source/Js_DiscImageDeviceStream.h
+@@ -1,11 +1,15 @@
+ #pragma once
+ 
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <vector>
+ #include "Stream.h"
+ 
+ class CJsDiscImageDeviceStream : public Framework::CStream
+ {
+ public:
+-	virtual ~CJsDiscImageDeviceStream() = default;
++	virtual ~CJsDiscImageDeviceStream();
+ 
+ 	void Seek(int64, Framework::STREAM_SEEK_DIRECTION) override;
+ 	uint64 Tell() override;
+@@ -15,5 +19,31 @@ public:
+ 	void Flush() override;
+ 
+ private:
++	//Games read a few sectors at a time, so whole chunks are kept around and the next ones are fetched in advance
++	enum
++	{
++		CHUNK_SIZE = 0x20000,
++		CHUNK_COUNT = 128,
++		PREFETCH_COUNT = 4,
++	};
++
++	struct CHUNK
++	{
++		uint64 index = ~0ULL;
++		uint64 lastUse = 0;
++		std::atomic<int32> state{0}; //0: empty, 1: loading, 2: ready, 3: failed
++		std::vector<uint8> data;
++	};
++
++	CHUNK* FindChunk(uint64);
++	CHUNK* RequestChunk(uint64);
++	void WaitChunk(CHUNK*);
++	uint64 GetSize();
++
++	std::vector<std::unique_ptr<CHUNK>> m_chunks;
++	std::mutex m_mutex;
++	uint64 m_useCounter = 0;
+ 	uint64 m_position = 0;
++	uint64 m_size = 0;
++	uint64 m_lastChunk = ~0ULL;
+ };
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+index 5c8ded9..c2706a6 100644
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -1,1015 +1,1030 @@
+-#include <cstdio>
+-#include <exception>
+-#include <memory>
+-#include <climits>
+-#include <fenv.h>
+-#include "FpUtils.h"
+-#include "make_unique.h"
+-#include "string_format.h"
+-#include "PS2VM.h"
+-#include "PS2VM_Preferences.h"
+-#include "ee/PS2OS.h"
+-#include "ee/EeExecutor.h"
+-#include "Ps2Const.h"
+-#include "iop/Iop_SifManPs2.h"
+-#include "iop/UsbBuzzerDevice.h"
+-#include "StdStream.h"
+-#include "StdStreamUtils.h"
+-#include "states/MemoryStateFile.h"
+-#include "zip/ZipArchiveWriter.h"
+-#include "zip/ZipArchiveReader.h"
+-#include "xml/Node.h"
+-#include "xml/Writer.h"
+-#include "xml/Parser.h"
+-#include "AppConfig.h"
+-#include "PathUtils.h"
+-#include "ThreadUtils.h"
+-#include "iop/IopBios.h"
+-#include "iop/ioman/HardDiskDevice.h"
+-#include "iop/ioman/OpticalMediaDevice.h"
+-#include "iop/ioman/PreferenceDirectoryDevice.h"
+-#include "Log.h"
+-#include "DiskUtils.h"
+-#include "GameConfig.h"
+-#ifdef __ANDROID__
+-#include "android/JavaVM.h"
+-#endif
+-
+-#define LOG_NAME ("ps2vm")
+-
+-#define THREAD_NAME ("PS2VM Thread")
+-
+-#define STATE_VM_TIMING_XML ("vm_timing.xml")
+-#define STATE_VM_TIMING_VBLANK_TICKS ("vblankTicks")
+-#define STATE_VM_TIMING_IN_VBLANK ("inVblank")
+-#define STATE_VM_TIMING_EE_EXECUTION_TICKS ("eeExecutionTicks")
+-#define STATE_VM_TIMING_IOP_EXECUTION_TICKS ("iopExecutionTicks")
+-#define STATE_VM_TIMING_SPU_UPDATE_TICKS ("spuUpdateTicks")
+-
+-#define PREF_PS2_ROM0_DIRECTORY_DEFAULT ("vfs/rom0")
+-#define PREF_PS2_HOST_DIRECTORY_DEFAULT ("vfs/host")
+-#define PREF_PS2_MC0_DIRECTORY_DEFAULT ("vfs/mc0")
+-#define PREF_PS2_MC1_DIRECTORY_DEFAULT ("vfs/mc1")
+-#define PREF_PS2_HDD_DIRECTORY_DEFAULT ("vfs/hdd")
+-#define PREF_PS2_ARCADEROMS_DIRECTORY_DEFAULT ("arcaderoms")
+-
+-CPS2VM::CPS2VM()
+-    : m_eeProfilerZone(CProfiler::GetInstance().RegisterZone("EE"))
+-    , m_iopProfilerZone(CProfiler::GetInstance().RegisterZone("IOP"))
+-    , m_spuProfilerZone(CProfiler::GetInstance().RegisterZone("SPU"))
+-    , m_gsSyncProfilerZone(CProfiler::GetInstance().RegisterZone("GSSYNC"))
+-    , m_otherProfilerZone(CProfiler::GetInstance().RegisterZone("OTHER"))
+-{
+-	// clang-format off
+-	static const std::pair<const char*, const char*> basicDirectorySettings[] =
+-	{
+-		std::make_pair(PREF_PS2_ROM0_DIRECTORY, PREF_PS2_ROM0_DIRECTORY_DEFAULT),
+-		std::make_pair(PREF_PS2_HOST_DIRECTORY, PREF_PS2_HOST_DIRECTORY_DEFAULT),
+-		std::make_pair(PREF_PS2_MC0_DIRECTORY, PREF_PS2_MC0_DIRECTORY_DEFAULT),
+-		std::make_pair(PREF_PS2_MC1_DIRECTORY, PREF_PS2_MC1_DIRECTORY_DEFAULT),
+-		std::make_pair(PREF_PS2_HDD_DIRECTORY, PREF_PS2_HDD_DIRECTORY_DEFAULT),
+-		std::make_pair(PREF_PS2_ARCADEROMS_DIRECTORY, PREF_PS2_ARCADEROMS_DIRECTORY_DEFAULT),
+-	};
+-	// clang-format on
+-
+-	for(const auto& basicDirectorySetting : basicDirectorySettings)
+-	{
+-		auto setting = basicDirectorySetting.first;
+-		auto path = basicDirectorySetting.second;
+-
+-		auto absolutePath = CAppConfig::GetInstance().GetBasePath() / path;
+-		Framework::PathUtils::EnsurePathExists(absolutePath);
+-		CAppConfig::GetInstance().RegisterPreferencePath(setting, absolutePath);
+-
+-		auto currentPath = CAppConfig::GetInstance().GetPreferencePath(setting);
+-		if(!fs::exists(currentPath))
+-		{
+-			CAppConfig::GetInstance().SetPreferencePath(setting, absolutePath);
+-		}
+-	}
+-
+-	CAppConfig::GetInstance().RegisterPreferencePath(PREF_PS2_CDROM0_PATH, "");
+-
+-	Framework::PathUtils::EnsurePathExists(GetStateDirectoryPath());
+-
+-	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, true);
+-	ReloadFrameRateLimit();
+-
+-	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, 100);
+-	ReloadSpuBlockCountImpl();
+-
+-	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_ARCADE_IO_SERVER_ENABLED, false);
+-	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_IO_SERVER_PORT, 9876);
+-}
+-
+-//////////////////////////////////////////////////
+-//Various Message Functions
+-//////////////////////////////////////////////////
+-
+-void CPS2VM::CreateGSHandler(const CGSHandler::FactoryFunction& factoryFunction)
+-{
+-	m_mailBox.SendCall([this, factoryFunction]() { CreateGsHandlerImpl(factoryFunction); }, true);
+-}
+-
+-CGSHandler* CPS2VM::GetGSHandler()
+-{
+-	return m_ee->m_gs;
+-}
+-
+-void CPS2VM::DestroyGSHandler()
+-{
+-	if(m_ee->m_gs == nullptr) return;
+-	m_mailBox.SendCall([this]() { DestroyGsHandlerImpl(); }, true);
+-}
+-
+-void CPS2VM::CreatePadHandler(const CPadHandler::FactoryFunction& factoryFunction)
+-{
+-	if(m_pad != nullptr) return;
+-	m_mailBox.SendCall([this, factoryFunction]() { CreatePadHandlerImpl(factoryFunction); }, true);
+-}
+-
+-CPadHandler* CPS2VM::GetPadHandler()
+-{
+-	return m_pad;
+-}
+-
+-bool CPS2VM::HasGunListener() const
+-{
+-	return m_gunListener != nullptr;
+-}
+-
+-void CPS2VM::SetGunListener(CScreenPositionListener* listener)
+-{
+-	m_gunListener = listener;
+-}
+-
+-void CPS2VM::ReportGunPosition(float x, float y)
+-{
+-	if(m_gunListener)
+-	{
+-		m_gunListener->SetScreenPosition(x, y);
+-	}
+-}
+-
+-bool CPS2VM::HasTouchListener() const
+-{
+-	return m_touchListener != nullptr;
+-}
+-
+-void CPS2VM::SetTouchListener(CScreenPositionListener* listener)
+-{
+-	m_touchListener = listener;
+-}
+-
+-void CPS2VM::ReportTouchPosition(float x, float y)
+-{
+-	if(m_touchListener)
+-	{
+-		m_touchListener->SetScreenPosition(x, y);
+-	}
+-}
+-
+-void CPS2VM::ReleaseScreenPosition()
+-{
+-	if(m_touchListener)
+-	{
+-		m_touchListener->ReleaseScreenPosition();
+-	}
+-}
+-
+-void CPS2VM::DestroyPadHandler()
+-{
+-	if(m_pad == nullptr) return;
+-	m_mailBox.SendCall([this]() { DestroyPadHandlerImpl(); }, true);
+-}
+-
+-void CPS2VM::CreateSoundHandler(const CSoundHandler::FactoryFunction& factoryFunction)
+-{
+-	if(m_soundHandler) return;
+-	std::exception_ptr exception;
+-	m_mailBox.SendCall([this, factoryFunction, &exception]() {
+-		try
+-		{
+-			CreateSoundHandlerImpl(factoryFunction);
+-		}
+-		catch(...)
+-		{
+-			exception = std::current_exception();
+-		}
+-	},
+-	                   true);
+-	if(exception)
+-	{
+-		std::rethrow_exception(exception);
+-	}
+-}
+-
+-CSoundHandler* CPS2VM::GetSoundHandler()
+-{
+-	return m_soundHandler;
+-}
+-
+-void CPS2VM::ReloadSpuBlockCount()
+-{
+-	m_mailBox.SendCall([this]() { ReloadSpuBlockCountImpl(); });
+-}
+-
+-void CPS2VM::DestroySoundHandler()
+-{
+-	if(m_soundHandler == nullptr) return;
+-	m_mailBox.SendCall([this]() { DestroySoundHandlerImpl(); }, true);
+-}
+-
+-void CPS2VM::SetEeFrequencyScale(uint32 numerator, uint32 denominator)
+-{
+-	m_eeFreqScaleNumerator = numerator;
+-	m_eeFreqScaleDenominator = denominator;
+-	ReloadFrameRateLimit();
+-}
+-
+-void CPS2VM::ReloadFrameRateLimit()
+-{
+-	uint32 hRefreshRate = PS2::GS_NTSC_HSYNC_FREQ;
+-	uint32 vRefreshRate = 60;
+-	if(m_ee && m_ee->m_gs)
+-	{
+-		hRefreshRate = m_ee->m_gs->GetCrtHSyncFrequency();
+-		vRefreshRate = m_ee->m_gs->GetCrtFrameRate();
+-	}
+-	bool limitFrameRate = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE);
+-	m_frameLimiter.SetFrameRate(limitFrameRate ? vRefreshRate : 0);
+-
+-	//At 1x scale, IOP runs 8 times slower than EE
+-	uint32 eeFreqScaled = PS2::EE_CLOCK_FREQ * m_eeFreqScaleNumerator / m_eeFreqScaleDenominator;
+-	m_iopTickStep = (m_eeTickStep / 8) * m_eeFreqScaleDenominator / m_eeFreqScaleNumerator;
+-
+-	m_hblankTicksTotal = eeFreqScaled / hRefreshRate;
+-
+-	uint32 frameTicks = eeFreqScaled / vRefreshRate;
+-	m_onScreenTicksTotal = frameTicks * 9 / 10;
+-	m_vblankTicksTotal = frameTicks / 10;
+-
+-	m_spuUpdateTicksTotal = (static_cast<int64>(eeFreqScaled) << SPU_UPDATE_TICKS_PRECISION) / (static_cast<int64>(DST_SAMPLE_RATE));
+-	m_spuUpdateTicksTotal *= static_cast<int64>(SAMPLES_PER_UPDATE);
+-}
+-
+-CVirtualMachine::STATUS CPS2VM::GetStatus() const
+-{
+-	return m_nStatus;
+-}
+-
+-void CPS2VM::StepEe()
+-{
+-	if(GetStatus() == RUNNING) return;
+-	m_singleStepEe = true;
+-	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
+-}
+-
+-void CPS2VM::StepIop()
+-{
+-	if(GetStatus() == RUNNING) return;
+-	m_singleStepIop = true;
+-	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
+-}
+-
+-void CPS2VM::StepVu0()
+-{
+-	if(GetStatus() == RUNNING) return;
+-	m_singleStepVu0 = true;
+-	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
+-}
+-
+-void CPS2VM::StepVu1()
+-{
+-	if(GetStatus() == RUNNING) return;
+-	m_singleStepVu1 = true;
+-	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
+-}
+-
+-void CPS2VM::Resume()
+-{
+-	if(m_nStatus == RUNNING) return;
+-	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
+-	OnRunningStateChange();
+-}
+-
+-void CPS2VM::Pause()
+-{
+-	if(m_nStatus == PAUSED) return;
+-	m_mailBox.SendCall(std::bind(&CPS2VM::PauseImpl, this), true);
+-	OnMachineStateChange();
+-	OnRunningStateChange();
+-}
+-
+-void CPS2VM::PauseAsync()
+-{
+-	if(m_nStatus == PAUSED) return;
+-	m_mailBox.SendCall([this]() {
+-		PauseImpl();
+-		OnMachineStateChange();
+-		OnRunningStateChange();
+-	});
+-}
+-
+-void CPS2VM::Reset(uint32 eeRamSize, uint32 iopRamSize)
+-{
+-	assert(m_nStatus == PAUSED);
+-	BeforeExecutableReloaded = ExecutableReloadedHandler();
+-	AfterExecutableReloaded = ExecutableReloadedHandler();
+-	m_eeRamSize = eeRamSize;
+-	m_iopRamSize = iopRamSize;
+-	ResetVM();
+-}
+-
+-void CPS2VM::Initialize()
+-{
+-	m_nEnd = false;
+-	m_thread = std::thread([&]() { EmuThread(); });
+-	Framework::ThreadUtils::SetThreadName(m_thread, THREAD_NAME);
+-}
+-
+-void CPS2VM::Destroy()
+-{
+-	m_mailBox.SendCall(std::bind(&CPS2VM::DestroyImpl, this));
+-	m_thread.join();
+-	DestroyVM();
+-}
+-
+-fs::path CPS2VM::GetStateDirectoryPath()
+-{
+-	return CAppConfig::GetInstance().GetBasePath() / fs::path("states/");
+-}
+-
+-fs::path CPS2VM::GenerateStatePath(unsigned int slot) const
+-{
+-	auto stateFileName = string_format("%s.st%d.zip", m_ee->m_os->GetExecutableName(), slot);
+-	return GetStateDirectoryPath() / fs::path(stateFileName);
+-}
+-
+-std::future<bool> CPS2VM::SaveState(const fs::path& statePath)
+-{
+-	auto promise = std::make_shared<std::promise<bool>>();
+-	auto future = promise->get_future();
+-	m_mailBox.SendCall(
+-	    [this, promise, statePath]() {
+-		    auto result = SaveVMState(statePath);
+-		    promise->set_value(result);
+-	    });
+-	return future;
+-}
+-
+-std::future<bool> CPS2VM::LoadState(const fs::path& statePath)
+-{
+-	auto promise = std::make_shared<std::promise<bool>>();
+-	auto future = promise->get_future();
+-	m_mailBox.SendCall(
+-	    [this, promise, statePath]() {
+-		    auto result = LoadVMState(statePath);
+-		    promise->set_value(result);
+-	    });
+-	return future;
+-}
+-
+-CPS2VM::CPU_UTILISATION_INFO CPS2VM::GetCpuUtilisationInfo() const
+-{
+-	return m_cpuUtilisation;
+-}
+-
+-#ifdef DEBUGGER_INCLUDED
+-
+-#define TAGS_SECTION_TAGS ("tags")
+-#define TAGS_SECTION_EE_FUNCTIONS ("ee_functions")
+-#define TAGS_SECTION_EE_COMMENTS ("ee_comments")
+-#define TAGS_SECTION_EE_VARIABLES ("ee_variables")
+-#define TAGS_SECTION_VU1_FUNCTIONS ("vu1_functions")
+-#define TAGS_SECTION_VU1_COMMENTS ("vu1_comments")
+-#define TAGS_SECTION_IOP ("iop")
+-#define TAGS_SECTION_IOP_FUNCTIONS ("functions")
+-#define TAGS_SECTION_IOP_COMMENTS ("comments")
+-#define TAGS_SECTION_IOP_VARIABLES ("variables")
+-
+-#define TAGS_PATH ("tags/")
+-
+-fs::path CPS2VM::MakeDebugTagsPackagePath(const char* packageName)
+-{
+-	auto tagsPath = CAppConfig::GetInstance().GetBasePath() / fs::path(TAGS_PATH);
+-	Framework::PathUtils::EnsurePathExists(tagsPath);
+-	auto tagsPackagePath = tagsPath / (std::string(packageName) + std::string(".tags.xml"));
+-	return tagsPackagePath;
+-}
+-
+-void CPS2VM::LoadDebugTags(const char* packageName)
+-{
+-	try
+-	{
+-		auto packagePath = MakeDebugTagsPackagePath(packageName);
+-		auto stream = Framework::CreateInputStdStream(packagePath.native());
+-		auto document = Framework::Xml::CParser::ParseDocument(stream);
+-		auto tagsNode = document->Select(TAGS_SECTION_TAGS);
+-		if(!tagsNode) return;
+-		m_ee->m_EE.m_Functions.Unserialize(tagsNode, TAGS_SECTION_EE_FUNCTIONS);
+-		m_ee->m_EE.m_Comments.Unserialize(tagsNode, TAGS_SECTION_EE_COMMENTS);
+-		m_ee->m_EE.m_Variables.Unserialize(tagsNode, TAGS_SECTION_EE_VARIABLES);
+-		m_ee->m_VU1.m_Functions.Unserialize(tagsNode, TAGS_SECTION_VU1_FUNCTIONS);
+-		m_ee->m_VU1.m_Comments.Unserialize(tagsNode, TAGS_SECTION_VU1_COMMENTS);
+-		{
+-			auto sectionNode = tagsNode->Select(TAGS_SECTION_IOP);
+-			if(sectionNode)
+-			{
+-				m_iop->m_cpu.m_Functions.Unserialize(sectionNode, TAGS_SECTION_IOP_FUNCTIONS);
+-				m_iop->m_cpu.m_Comments.Unserialize(sectionNode, TAGS_SECTION_IOP_COMMENTS);
+-				m_iop->m_cpu.m_Variables.Unserialize(sectionNode, TAGS_SECTION_IOP_VARIABLES);
+-				m_iop->m_bios->LoadDebugTags(sectionNode);
+-			}
+-		}
+-	}
+-	catch(...)
+-	{
+-	}
+-}
+-
+-void CPS2VM::SaveDebugTags(const char* packageName)
+-{
+-	try
+-	{
+-		auto packagePath = MakeDebugTagsPackagePath(packageName);
+-		auto stream = Framework::CreateOutputStdStream(packagePath.native());
+-		auto document = std::make_unique<Framework::Xml::CNode>(TAGS_SECTION_TAGS, true);
+-		m_ee->m_EE.m_Functions.Serialize(document.get(), TAGS_SECTION_EE_FUNCTIONS);
+-		m_ee->m_EE.m_Comments.Serialize(document.get(), TAGS_SECTION_EE_COMMENTS);
+-		m_ee->m_EE.m_Variables.Serialize(document.get(), TAGS_SECTION_EE_VARIABLES);
+-		m_ee->m_VU1.m_Functions.Serialize(document.get(), TAGS_SECTION_VU1_FUNCTIONS);
+-		m_ee->m_VU1.m_Comments.Serialize(document.get(), TAGS_SECTION_VU1_COMMENTS);
+-		{
+-			auto iopNode = std::make_unique<Framework::Xml::CNode>(TAGS_SECTION_IOP, true);
+-			m_iop->m_cpu.m_Functions.Serialize(iopNode.get(), TAGS_SECTION_IOP_FUNCTIONS);
+-			m_iop->m_cpu.m_Comments.Serialize(iopNode.get(), TAGS_SECTION_IOP_COMMENTS);
+-			m_iop->m_cpu.m_Variables.Serialize(iopNode.get(), TAGS_SECTION_IOP_VARIABLES);
+-			m_iop->m_bios->SaveDebugTags(iopNode.get());
+-			document->InsertNode(std::move(iopNode));
+-		}
+-		Framework::Xml::CWriter::WriteDocument(stream, document.get());
+-	}
+-	catch(...)
+-	{
+-	}
+-}
+-
+-#endif
+-
+-//////////////////////////////////////////////////
+-//Non extern callable methods
+-//////////////////////////////////////////////////
+-
+-void CPS2VM::ValidateThreadContext()
+-{
+-	FRAMEWORK_MAYBE_UNUSED auto currThreadId = std::this_thread::get_id();
+-	FRAMEWORK_MAYBE_UNUSED auto vmThreadId = m_thread.get_id();
+-	assert(vmThreadId == std::thread::id() || currThreadId == vmThreadId);
+-}
+-
+-void CPS2VM::CreateVM()
+-{
+-	m_iop = std::make_unique<Iop::CSubSystem>(true);
+-	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
+-
+-	m_ee = std::make_unique<Ee::CSubSystem>(m_iop->m_ram, *iopOs);
+-	m_OnRequestLoadExecutableConnection = m_ee->m_os->OnRequestLoadExecutable.Connect(std::bind(&CPS2VM::ReloadExecutable, this, std::placeholders::_1, std::placeholders::_2));
+-	m_OnExecutableChangeConnection = m_ee->m_os->OnExecutableChange.Connect(std::bind(&CPS2VM::OnExecutableChange, this));
+-	m_OnCrtModeChangeConnection = m_ee->m_os->OnCrtModeChange.Connect(std::bind(&CPS2VM::OnCrtModeChange, this));
+-
+-	ResetVM();
+-}
+-
+-void CPS2VM::ResetVM()
+-{
+-	assert(m_eeRamSize != 0);
+-	assert(m_iopRamSize != 0);
+-
+-	assert(m_eeRamSize <= PS2::EE_RAM_SIZE);
+-	assert(m_iopRamSize <= PS2::IOP_RAM_SIZE);
+-
+-	m_ee->Reset(m_eeRamSize);
+-	m_iop->Reset();
+-
+-	if(m_ee->m_gs != NULL)
+-	{
+-		m_ee->m_gs->Reset();
+-	}
+-
+-	{
+-		auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
+-		assert(iopOs);
+-
+-		iopOs->Reset(m_iopRamSize, std::make_shared<Iop::CSifManPs2>(m_ee->m_sif, m_ee->m_ram, m_iop->m_ram));
+-
+-		iopOs->GetIoman()->RegisterDevice("rom0", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_ROM0_DIRECTORY));
+-		iopOs->GetIoman()->RegisterDevice("host", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_HOST_DIRECTORY));
+-		iopOs->GetIoman()->RegisterDevice("host0", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_HOST_DIRECTORY));
+-		iopOs->GetIoman()->RegisterDevice("mc0", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_MC0_DIRECTORY));
+-		iopOs->GetIoman()->RegisterDevice("mc1", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_MC1_DIRECTORY));
+-		iopOs->GetIoman()->RegisterDevice("cdrom", Iop::Ioman::DevicePtr(new Iop::Ioman::COpticalMediaDevice(m_cdrom0)));
+-		iopOs->GetIoman()->RegisterDevice("cdrom0", Iop::Ioman::DevicePtr(new Iop::Ioman::COpticalMediaDevice(m_cdrom0)));
+-		iopOs->GetIoman()->RegisterDevice("cdrom1", Iop::Ioman::DevicePtr(new Iop::Ioman::COpticalMediaDevice(m_cdrom0)));
+-		iopOs->GetIoman()->RegisterDevice("hdd0", std::make_shared<Iop::Ioman::CHardDiskDevice>());
+-
+-		iopOs->GetLoadcore()->SetLoadExecutableHandler(std::bind(&CPS2OS::LoadExecutable, m_ee->m_os, std::placeholders::_1, std::placeholders::_2));
+-	}
+-
+-	CDROM0_SyncPath();
+-
+-	SetEeFrequencyScale(1, 1);
+-
+-	m_hblankTicks = m_hblankTicksTotal;
+-	m_vblankTicks = m_onScreenTicksTotal;
+-	m_spuUpdateTicks = m_spuUpdateTicksTotal;
+-	m_inVblank = false;
+-
+-	m_eeExecutionTicks = 0;
+-	m_iopExecutionTicks = 0;
+-
+-	m_currentSpuBlock = 0;
+-	m_iop->m_spuCore0.SetDestinationSamplingRate(DST_SAMPLE_RATE);
+-	m_iop->m_spuCore1.SetDestinationSamplingRate(DST_SAMPLE_RATE);
+-
+-	RegisterModulesInPadHandler();
+-	m_gunListener = nullptr;
+-	m_touchListener = nullptr;
+-}
+-
+-void CPS2VM::DestroyVM()
+-{
+-	CDROM0_Reset();
+-}
+-
+-bool CPS2VM::SaveVMState(const fs::path& statePath)
+-{
+-	if(m_ee->m_gs == NULL)
+-	{
+-		printf("PS2VM: GS Handler was not instancied. Cannot save state.\r\n");
+-		return false;
+-	}
+-
+-	try
+-	{
+-		auto stateStream = Framework::CreateOutputStdStream(statePath.native());
+-		Framework::CZipArchiveWriter archive;
+-
+-		m_ee->SaveState(archive);
+-		m_iop->SaveState(archive);
+-		m_ee->m_gs->SaveState(archive);
+-		SaveVmTimingState(archive);
+-
+-		archive.Write(stateStream);
+-	}
+-	catch(...)
+-	{
+-		return false;
+-	}
+-
+-	return true;
+-}
+-
+-bool CPS2VM::LoadVMState(const fs::path& statePath)
+-{
+-	if(m_ee->m_gs == NULL)
+-	{
+-		printf("PS2VM: GS Handler was not instancied. Cannot load state.\r\n");
+-		return false;
+-	}
+-
+-	try
+-	{
+-		auto stateStream = Framework::CreateInputStdStream(statePath.native());
+-		Framework::CZipArchiveReader archive(stateStream);
+-
+-		try
+-		{
+-			m_ee->LoadState(archive);
+-			m_iop->LoadState(archive);
+-			m_ee->m_gs->LoadState(archive);
+-			LoadVmTimingState(archive);
+-
+-			ReloadFrameRateLimit();
+-		}
+-		catch(...)
+-		{
+-			//Any error that occurs in the previous block is critical
+-			PauseImpl();
+-			throw;
+-		}
+-	}
+-	catch(...)
+-	{
+-		return false;
+-	}
+-
+-	OnMachineStateChange();
+-
+-	return true;
+-}
+-
+-void CPS2VM::SaveVmTimingState(Framework::CZipArchiveWriter& archive)
+-{
+-	auto registerFile = std::make_unique<CRegisterStateFile>(STATE_VM_TIMING_XML);
+-	registerFile->SetRegister32(STATE_VM_TIMING_VBLANK_TICKS, m_vblankTicks);
+-	registerFile->SetRegister32(STATE_VM_TIMING_IN_VBLANK, m_inVblank);
+-	registerFile->SetRegister32(STATE_VM_TIMING_EE_EXECUTION_TICKS, m_eeExecutionTicks);
+-	registerFile->SetRegister32(STATE_VM_TIMING_IOP_EXECUTION_TICKS, m_iopExecutionTicks);
+-	registerFile->SetRegister64(STATE_VM_TIMING_SPU_UPDATE_TICKS, m_spuUpdateTicks);
+-	archive.InsertFile(std::move(registerFile));
+-}
+-
+-void CPS2VM::LoadVmTimingState(Framework::CZipArchiveReader& archive)
+-{
+-	CRegisterStateFile registerFile(*archive.BeginReadFile(STATE_VM_TIMING_XML));
+-	m_vblankTicks = registerFile.GetRegister32(STATE_VM_TIMING_VBLANK_TICKS);
+-	m_inVblank = registerFile.GetRegister32(STATE_VM_TIMING_IN_VBLANK) != 0;
+-	m_eeExecutionTicks = registerFile.GetRegister32(STATE_VM_TIMING_EE_EXECUTION_TICKS);
+-	m_iopExecutionTicks = registerFile.GetRegister32(STATE_VM_TIMING_IOP_EXECUTION_TICKS);
+-	m_spuUpdateTicks = registerFile.GetRegister64(STATE_VM_TIMING_SPU_UPDATE_TICKS);
+-}
+-
+-void CPS2VM::PauseImpl()
+-{
+-	m_nStatus = PAUSED;
+-}
+-
+-void CPS2VM::ResumeImpl()
+-{
+-#ifdef DEBUGGER_INCLUDED
+-	m_ee->m_EE.m_executor->DisableBreakpointsOnce();
+-	m_iop->m_cpu.m_executor->DisableBreakpointsOnce();
+-	m_ee->m_VU1.m_executor->DisableBreakpointsOnce();
+-#endif
+-	m_nStatus = RUNNING;
+-}
+-
+-void CPS2VM::DestroyImpl()
+-{
+-	DestroyGsHandlerImpl();
+-	DestroyPadHandlerImpl();
+-	DestroySoundHandlerImpl();
+-	m_nEnd = true;
+-}
+-
+-void CPS2VM::CreateGsHandlerImpl(const CGSHandler::FactoryFunction& factoryFunction)
+-{
+-	auto gs = m_ee->m_gs;
+-	m_ee->m_gs = factoryFunction();
+-	m_ee->m_gs->SetIntc(&m_ee->m_intc);
+-	m_ee->m_gs->Initialize();
+-	m_ee->m_gs->SendGSCall([this]() {
+-		static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->AttachExceptionHandlerToThread();
+-	});
+-	if(gs)
+-	{
+-		m_ee->m_gs->Copy(gs);
+-		gs->Release();
+-		delete gs;
+-	}
+-}
+-
+-void CPS2VM::DestroyGsHandlerImpl()
+-{
+-	if(m_ee->m_gs == nullptr) return;
+-	m_ee->m_gs->Release();
+-	delete m_ee->m_gs;
+-	m_ee->m_gs = nullptr;
+-}
+-
+-void CPS2VM::CreatePadHandlerImpl(const CPadHandler::FactoryFunction& factoryFunction)
+-{
+-	m_pad = factoryFunction();
+-	RegisterModulesInPadHandler();
+-}
+-
+-void CPS2VM::DestroyPadHandlerImpl()
+-{
+-	if(m_pad == nullptr) return;
+-	delete m_pad;
+-	m_pad = nullptr;
+-}
+-
+-void CPS2VM::CreateSoundHandlerImpl(const CSoundHandler::FactoryFunction& factoryFunction)
+-{
+-	m_soundHandler = factoryFunction();
+-}
+-
+-void CPS2VM::ReloadSpuBlockCountImpl()
+-{
+-	ValidateThreadContext();
+-	m_currentSpuBlock = 0;
+-	auto spuBlockCount = CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT);
+-	assert(spuBlockCount <= MAX_BLOCK_COUNT);
+-	spuBlockCount = std::min<int>(spuBlockCount, MAX_BLOCK_COUNT);
+-	m_spuBlockCount = spuBlockCount;
+-}
+-
+-void CPS2VM::DestroySoundHandlerImpl()
+-{
+-	if(m_soundHandler == nullptr) return;
+-	delete m_soundHandler;
+-	m_soundHandler = nullptr;
+-}
+-
+-void CPS2VM::UpdateEe()
+-{
+-#ifdef PROFILE
+-	CProfilerZone profilerZone(m_eeProfilerZone);
+-#endif
+-
+-	while(m_eeExecutionTicks > 0)
+-	{
+-		int executed = m_ee->ExecuteCpu(m_singleStepEe ? 1 : m_eeExecutionTicks);
+-		if(m_ee->IsCpuIdle())
+-		{
+-			m_cpuUtilisation.eeIdleTicks += (m_eeExecutionTicks - executed);
+-			executed = m_eeExecutionTicks;
+-		}
+-		m_cpuUtilisation.eeTotalTicks += executed;
+-
+-		m_ee->m_vpu0->Execute(m_singleStepVu0 ? 1 : executed);
+-		m_ee->m_vpu1->Execute(m_singleStepVu1 ? 1 : executed);
+-
+-		m_eeExecutionTicks -= executed;
+-		m_spuUpdateTicks -= (static_cast<int64>(executed) << SPU_UPDATE_TICKS_PRECISION);
+-		m_ee->CountTicks(executed);
+-		m_hblankTicks -= executed;
+-		m_vblankTicks -= executed;
+-
+-#ifdef DEBUGGER_INCLUDED
+-		if(m_singleStepEe || m_singleStepVu0 || m_singleStepVu1) break;
+-		if(m_ee->m_EE.m_executor->MustBreak()) break;
+-#endif
+-	}
+-}
+-
+-void CPS2VM::UpdateIop()
+-{
+-#ifdef PROFILE
+-	CProfilerZone profilerZone(m_iopProfilerZone);
+-#endif
+-
+-	while(m_iopExecutionTicks > 0)
+-	{
+-		int executed = m_iop->ExecuteCpu(m_singleStepIop ? 1 : m_iopExecutionTicks);
+-		if(m_iop->IsCpuIdle())
+-		{
+-			m_cpuUtilisation.iopIdleTicks += (m_iopExecutionTicks - executed);
+-			executed = m_iopExecutionTicks;
+-		}
+-		m_cpuUtilisation.iopTotalTicks += executed;
+-
+-		m_iopExecutionTicks -= executed;
+-		m_iop->CountTicks(executed);
+-
+-#ifdef DEBUGGER_INCLUDED
+-		if(m_singleStepIop) break;
+-		if(m_iop->m_cpu.m_executor->MustBreak()) break;
+-#endif
+-	}
+-}
+-
+-void CPS2VM::UpdateSpu()
+-{
+-#ifdef PROFILE
+-	CProfilerZone profilerZone(m_spuProfilerZone);
+-#endif
+-
+-	unsigned int blockOffset = (BLOCK_SIZE * m_currentSpuBlock);
+-	int16* samplesSpu0 = m_samples + blockOffset;
+-
+-	m_iop->m_spuCore0.Render(samplesSpu0, BLOCK_SIZE);
+-
+-	if(m_iop->m_spuCore1.IsEnabled())
+-	{
+-		int16 samplesSpu1[BLOCK_SIZE];
+-		m_iop->m_spuCore1.Render(samplesSpu1, BLOCK_SIZE);
+-
+-		for(unsigned int i = 0; i < BLOCK_SIZE; i++)
+-		{
+-			// Core0 output should be mixed with Core1 at volume
+-			// corresponding to Core1's AVOL register values
+-			int32 volume = (i % 2) ? m_iop->m_spuCore1.m_extInputVolR : m_iop->m_spuCore1.m_extInputVolL;
+-			Iop::CSpuBase::MixSamples(samplesSpu0[i], volume, &samplesSpu1[i]);
+-			samplesSpu0[i] = samplesSpu1[i];
+-		}
+-	}
+-
+-	m_currentSpuBlock++;
+-	if(m_currentSpuBlock == m_spuBlockCount)
+-	{
+-		if(m_soundHandler)
+-		{
+-			m_soundHandler->RecycleBuffers();
+-			m_soundHandler->Write(m_samples, BLOCK_SIZE * m_spuBlockCount, DST_SAMPLE_RATE);
+-		}
+-		m_currentSpuBlock = 0;
+-	}
+-}
+-
+-void CPS2VM::CDROM0_SyncPath()
+-{
+-	//TODO: Check if there's an m_cdrom0 already
+-	//TODO: Check if files are linked to this m_cdrom0 too and do something with them
+-
+-	CDROM0_Reset();
+-
+-	auto path = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_CDROM0_PATH);
+-	if(!path.empty())
+-	{
+-		try
+-		{
+-			m_cdrom0 = DiskUtils::CreateOpticalMediaFromPath(path);
+-			SetIopOpticalMedia(m_cdrom0.get());
+-		}
+-		catch(const std::exception& Exception)
+-		{
+-			printf("PS2VM: Error mounting cdrom0 device: %s\r\n", Exception.what());
+-		}
+-	}
+-}
+-
+-void CPS2VM::CDROM0_Reset()
+-{
+-	SetIopOpticalMedia(nullptr);
+-	m_cdrom0.reset();
+-}
+-
+-void CPS2VM::SetIopOpticalMedia(COpticalMedia* opticalMedia)
+-{
+-	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
+-	assert(iopOs);
+-
+-	iopOs->GetCdvdfsv()->SetOpticalMedia(opticalMedia);
+-	iopOs->GetCdvdman()->SetOpticalMedia(opticalMedia);
+-}
+-
+-void CPS2VM::RegisterModulesInPadHandler()
+-{
+-	if(m_pad == nullptr) return;
+-
+-	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
+-	assert(iopOs);
+-
+-	m_pad->RemoveAllListeners();
+-	m_pad->InsertListener(iopOs->GetPadman());
+-	m_pad->InsertListener(&m_iop->m_sio2);
+-
+-	{
+-		auto device = iopOs->GetUsbd()->GetDevice<Iop::CBuzzerUsbDevice>();
+-		device->SetPadHandler(m_pad);
+-	}
+-}
+-
+-void CPS2VM::ReloadExecutable(const char* executablePath, const CPS2OS::ArgumentList& arguments)
+-{
+-	{
+-		//SPU RAM is not cleared by a LoadExecPS2 operation, we must keep its contents
+-		//Deus Ex uses SPU RAM to keep game state in between executable reloads
+-		auto savedSpuRam = std::vector<uint8>(PS2::SPU_RAM_SIZE);
+-		memcpy(savedSpuRam.data(), m_iop->m_spuRam, PS2::SPU_RAM_SIZE);
+-		ResetVM();
+-		memcpy(m_iop->m_spuRam, savedSpuRam.data(), PS2::SPU_RAM_SIZE);
+-	}
+-	if(BeforeExecutableReloaded)
+-	{
+-		BeforeExecutableReloaded(this);
+-	}
+-	m_ee->m_os->BootFromVirtualPath(executablePath, arguments);
+-	if(AfterExecutableReloaded)
+-	{
+-		AfterExecutableReloaded(this);
+-	}
+-}
+-
+-void CPS2VM::OnExecutableChange()
+-{
+-	CGameConfig::ApplyGameConfig(*this);
+-}
+-
+-void CPS2VM::OnCrtModeChange()
+-{
+-	ReloadFrameRateLimit();
+-}
+-
+-void CPS2VM::EmuThread()
+-{
+-	CreateVM();
+-	fesetround(FE_TOWARDZERO);
+-	FpUtils::SetDenormalHandlingMode();
+-	CProfiler::GetInstance().SetWorkThread();
+-#ifdef __ANDROID__
+-	JNIEnv* env = nullptr;
+-	Framework::CJavaVM::AttachCurrentThread(&env, THREAD_NAME);
+-#endif
+-#ifdef PROFILE
+-	CProfilerZone profilerZone(m_otherProfilerZone);
+-#endif
+-	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->AddExceptionHandler();
+-	m_frameLimiter.BeginFrame();
+-	while(1)
+-	{
+-		while(m_mailBox.IsPending())
+-		{
+-			m_mailBox.ReceiveCall();
+-		}
+-		if(m_nEnd) break;
+-		if(m_nStatus == PAUSED)
+-		{
+-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+-		}
+-		if(m_nStatus == RUNNING)
+-		{
+-			if(m_spuUpdateTicks <= 0)
+-			{
+-				UpdateSpu();
+-				m_spuUpdateTicks += m_spuUpdateTicksTotal;
+-			}
+-
+-			{
+-				if(m_hblankTicks <= 0)
+-				{
+-					m_hblankTicks += m_hblankTicksTotal;
+-					if(m_ee->m_gs)
+-					{
+-						m_ee->m_gs->SetHBlank();
+-					}
+-				}
+-
+-				//Check vblank stuff
+-				if(m_vblankTicks <= 0)
+-				{
+-					m_inVblank = !m_inVblank;
+-					if(m_inVblank)
+-					{
+-						m_vblankTicks += m_vblankTicksTotal;
+-						m_ee->NotifyVBlankStart();
+-						m_iop->NotifyVBlankStart();
+-
+-						if(m_ee->m_gs != NULL)
+-						{
+-#ifdef PROFILE
+-							CProfilerZone profilerZone(m_gsSyncProfilerZone);
+-#endif
+-							m_ee->m_gs->SetVBlank();
+-						}
+-
+-						if(m_pad != NULL)
+-						{
+-							m_pad->Update(m_ee->m_ram);
+-						}
+-#ifdef PROFILE
+-						//Finish up profile
+-						CProfiler::GetInstance().CountCurrentZone();
+-#endif
+-						OnNewFrame();
+-#ifdef PROFILE
+-						CProfiler::GetInstance().Reset();
+-#endif
+-						m_cpuUtilisation = CPU_UTILISATION_INFO();
+-					}
+-					else
+-					{
+-						m_vblankTicks += m_onScreenTicksTotal;
+-						m_ee->NotifyVBlankEnd();
+-						m_iop->NotifyVBlankEnd();
+-						if(m_ee->m_gs != NULL)
+-						{
+-							m_ee->m_gs->ResetVBlank();
+-						}
+-						m_frameLimiter.EndFrame();
+-						m_frameLimiter.BeginFrame();
+-					}
+-				}
+-
+-				m_eeExecutionTicks += m_eeTickStep;
+-				m_iopExecutionTicks += m_iopTickStep;
+-
+-				UpdateEe();
+-				UpdateIop();
+-			}
+-#ifdef DEBUGGER_INCLUDED
+-			if(
+-			    m_ee->m_EE.m_executor->MustBreak() ||
+-			    m_iop->m_cpu.m_executor->MustBreak() ||
+-			    m_ee->m_VU1.m_executor->MustBreak() ||
+-			    m_singleStepEe || m_singleStepIop || m_singleStepVu0 || m_singleStepVu1)
+-			{
+-				m_nStatus = PAUSED;
+-				m_singleStepEe = false;
+-				m_singleStepIop = false;
+-				m_singleStepVu0 = false;
+-				m_singleStepVu1 = false;
+-				OnRunningStateChange();
+-				OnMachineStateChange();
+-			}
+-#endif
+-		}
+-	}
+-	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->RemoveExceptionHandler();
+-#ifdef __ANDROID__
+-	Framework::CJavaVM::DetachCurrentThread();
+-#endif
+-}
++#include <cstdio>
++#include <exception>
++#include <memory>
++#include <climits>
++#include <fenv.h>
++#include "FpUtils.h"
++#include "make_unique.h"
++#include "string_format.h"
++#include "PS2VM.h"
++#include "PerfStats.h"
++#include "PS2VM_Preferences.h"
++#include "ee/PS2OS.h"
++#include "ee/EeExecutor.h"
++#include "Ps2Const.h"
++#include "iop/Iop_SifManPs2.h"
++#include "iop/UsbBuzzerDevice.h"
++#include "StdStream.h"
++#include "StdStreamUtils.h"
++#include "states/MemoryStateFile.h"
++#include "zip/ZipArchiveWriter.h"
++#include "zip/ZipArchiveReader.h"
++#include "xml/Node.h"
++#include "xml/Writer.h"
++#include "xml/Parser.h"
++#include "AppConfig.h"
++#include "PathUtils.h"
++#include "ThreadUtils.h"
++#include "iop/IopBios.h"
++#include "iop/ioman/HardDiskDevice.h"
++#include "iop/ioman/OpticalMediaDevice.h"
++#include "iop/ioman/PreferenceDirectoryDevice.h"
++#include "Log.h"
++#include "DiskUtils.h"
++#include "GameConfig.h"
++#ifdef __ANDROID__
++#include "android/JavaVM.h"
++#endif
++
++#define LOG_NAME ("ps2vm")
++
++#define THREAD_NAME ("PS2VM Thread")
++
++#define STATE_VM_TIMING_XML ("vm_timing.xml")
++#define STATE_VM_TIMING_VBLANK_TICKS ("vblankTicks")
++#define STATE_VM_TIMING_IN_VBLANK ("inVblank")
++#define STATE_VM_TIMING_EE_EXECUTION_TICKS ("eeExecutionTicks")
++#define STATE_VM_TIMING_IOP_EXECUTION_TICKS ("iopExecutionTicks")
++#define STATE_VM_TIMING_SPU_UPDATE_TICKS ("spuUpdateTicks")
++
++#define PREF_PS2_ROM0_DIRECTORY_DEFAULT ("vfs/rom0")
++#define PREF_PS2_HOST_DIRECTORY_DEFAULT ("vfs/host")
++#define PREF_PS2_MC0_DIRECTORY_DEFAULT ("vfs/mc0")
++#define PREF_PS2_MC1_DIRECTORY_DEFAULT ("vfs/mc1")
++#define PREF_PS2_HDD_DIRECTORY_DEFAULT ("vfs/hdd")
++#define PREF_PS2_ARCADEROMS_DIRECTORY_DEFAULT ("arcaderoms")
++
++CPS2VM::CPS2VM()
++    : m_eeProfilerZone(CProfiler::GetInstance().RegisterZone("EE"))
++    , m_iopProfilerZone(CProfiler::GetInstance().RegisterZone("IOP"))
++    , m_spuProfilerZone(CProfiler::GetInstance().RegisterZone("SPU"))
++    , m_gsSyncProfilerZone(CProfiler::GetInstance().RegisterZone("GSSYNC"))
++    , m_otherProfilerZone(CProfiler::GetInstance().RegisterZone("OTHER"))
++{
++	// clang-format off
++	static const std::pair<const char*, const char*> basicDirectorySettings[] =
++	{
++		std::make_pair(PREF_PS2_ROM0_DIRECTORY, PREF_PS2_ROM0_DIRECTORY_DEFAULT),
++		std::make_pair(PREF_PS2_HOST_DIRECTORY, PREF_PS2_HOST_DIRECTORY_DEFAULT),
++		std::make_pair(PREF_PS2_MC0_DIRECTORY, PREF_PS2_MC0_DIRECTORY_DEFAULT),
++		std::make_pair(PREF_PS2_MC1_DIRECTORY, PREF_PS2_MC1_DIRECTORY_DEFAULT),
++		std::make_pair(PREF_PS2_HDD_DIRECTORY, PREF_PS2_HDD_DIRECTORY_DEFAULT),
++		std::make_pair(PREF_PS2_ARCADEROMS_DIRECTORY, PREF_PS2_ARCADEROMS_DIRECTORY_DEFAULT),
++	};
++	// clang-format on
++
++	for(const auto& basicDirectorySetting : basicDirectorySettings)
++	{
++		auto setting = basicDirectorySetting.first;
++		auto path = basicDirectorySetting.second;
++
++		auto absolutePath = CAppConfig::GetInstance().GetBasePath() / path;
++		Framework::PathUtils::EnsurePathExists(absolutePath);
++		CAppConfig::GetInstance().RegisterPreferencePath(setting, absolutePath);
++
++		auto currentPath = CAppConfig::GetInstance().GetPreferencePath(setting);
++		if(!fs::exists(currentPath))
++		{
++			CAppConfig::GetInstance().SetPreferencePath(setting, absolutePath);
++		}
++	}
++
++	CAppConfig::GetInstance().RegisterPreferencePath(PREF_PS2_CDROM0_PATH, "");
++
++	Framework::PathUtils::EnsurePathExists(GetStateDirectoryPath());
++
++	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, true);
++	ReloadFrameRateLimit();
++
++	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, 100);
++	ReloadSpuBlockCountImpl();
++
++	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_ARCADE_IO_SERVER_ENABLED, false);
++	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_IO_SERVER_PORT, 9876);
++}
++
++//////////////////////////////////////////////////
++//Various Message Functions
++//////////////////////////////////////////////////
++
++void CPS2VM::CreateGSHandler(const CGSHandler::FactoryFunction& factoryFunction)
++{
++	m_mailBox.SendCall([this, factoryFunction]() { CreateGsHandlerImpl(factoryFunction); }, true);
++}
++
++CGSHandler* CPS2VM::GetGSHandler()
++{
++	return m_ee->m_gs;
++}
++
++void CPS2VM::DestroyGSHandler()
++{
++	if(m_ee->m_gs == nullptr) return;
++	m_mailBox.SendCall([this]() { DestroyGsHandlerImpl(); }, true);
++}
++
++void CPS2VM::CreatePadHandler(const CPadHandler::FactoryFunction& factoryFunction)
++{
++	if(m_pad != nullptr) return;
++	m_mailBox.SendCall([this, factoryFunction]() { CreatePadHandlerImpl(factoryFunction); }, true);
++}
++
++CPadHandler* CPS2VM::GetPadHandler()
++{
++	return m_pad;
++}
++
++bool CPS2VM::HasGunListener() const
++{
++	return m_gunListener != nullptr;
++}
++
++void CPS2VM::SetGunListener(CScreenPositionListener* listener)
++{
++	m_gunListener = listener;
++}
++
++void CPS2VM::ReportGunPosition(float x, float y)
++{
++	if(m_gunListener)
++	{
++		m_gunListener->SetScreenPosition(x, y);
++	}
++}
++
++bool CPS2VM::HasTouchListener() const
++{
++	return m_touchListener != nullptr;
++}
++
++void CPS2VM::SetTouchListener(CScreenPositionListener* listener)
++{
++	m_touchListener = listener;
++}
++
++void CPS2VM::ReportTouchPosition(float x, float y)
++{
++	if(m_touchListener)
++	{
++		m_touchListener->SetScreenPosition(x, y);
++	}
++}
++
++void CPS2VM::ReleaseScreenPosition()
++{
++	if(m_touchListener)
++	{
++		m_touchListener->ReleaseScreenPosition();
++	}
++}
++
++void CPS2VM::DestroyPadHandler()
++{
++	if(m_pad == nullptr) return;
++	m_mailBox.SendCall([this]() { DestroyPadHandlerImpl(); }, true);
++}
++
++void CPS2VM::CreateSoundHandler(const CSoundHandler::FactoryFunction& factoryFunction)
++{
++	if(m_soundHandler) return;
++	std::exception_ptr exception;
++	m_mailBox.SendCall([this, factoryFunction, &exception]() {
++		try
++		{
++			CreateSoundHandlerImpl(factoryFunction);
++		}
++		catch(...)
++		{
++			exception = std::current_exception();
++		}
++	},
++	                   true);
++	if(exception)
++	{
++		std::rethrow_exception(exception);
++	}
++}
++
++CSoundHandler* CPS2VM::GetSoundHandler()
++{
++	return m_soundHandler;
++}
++
++void CPS2VM::ReloadSpuBlockCount()
++{
++	m_mailBox.SendCall([this]() { ReloadSpuBlockCountImpl(); });
++}
++
++void CPS2VM::DestroySoundHandler()
++{
++	if(m_soundHandler == nullptr) return;
++	m_mailBox.SendCall([this]() { DestroySoundHandlerImpl(); }, true);
++}
++
++void CPS2VM::SetEeFrequencyScale(uint32 numerator, uint32 denominator)
++{
++	m_eeFreqScaleNumerator = numerator;
++	m_eeFreqScaleDenominator = denominator;
++	ReloadFrameRateLimit();
++}
++
++void CPS2VM::ReloadFrameRateLimit()
++{
++	uint32 hRefreshRate = PS2::GS_NTSC_HSYNC_FREQ;
++	uint32 vRefreshRate = 60;
++	if(m_ee && m_ee->m_gs)
++	{
++		hRefreshRate = m_ee->m_gs->GetCrtHSyncFrequency();
++		vRefreshRate = m_ee->m_gs->GetCrtFrameRate();
++	}
++	bool limitFrameRate = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE);
++	m_frameLimiter.SetFrameRate(limitFrameRate ? vRefreshRate : 0);
++
++	//At 1x scale, IOP runs 8 times slower than EE
++	uint32 eeFreqScaled = PS2::EE_CLOCK_FREQ * m_eeFreqScaleNumerator / m_eeFreqScaleDenominator;
++	m_iopTickStep = (m_eeTickStep / 8) * m_eeFreqScaleDenominator / m_eeFreqScaleNumerator;
++
++	m_hblankTicksTotal = eeFreqScaled / hRefreshRate;
++
++	uint32 frameTicks = eeFreqScaled / vRefreshRate;
++	m_onScreenTicksTotal = frameTicks * 9 / 10;
++	m_vblankTicksTotal = frameTicks / 10;
++
++	m_spuUpdateTicksTotal = (static_cast<int64>(eeFreqScaled) << SPU_UPDATE_TICKS_PRECISION) / (static_cast<int64>(DST_SAMPLE_RATE));
++	m_spuUpdateTicksTotal *= static_cast<int64>(SAMPLES_PER_UPDATE);
++}
++
++CVirtualMachine::STATUS CPS2VM::GetStatus() const
++{
++	return m_nStatus;
++}
++
++void CPS2VM::StepEe()
++{
++	if(GetStatus() == RUNNING) return;
++	m_singleStepEe = true;
++	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
++}
++
++void CPS2VM::StepIop()
++{
++	if(GetStatus() == RUNNING) return;
++	m_singleStepIop = true;
++	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
++}
++
++void CPS2VM::StepVu0()
++{
++	if(GetStatus() == RUNNING) return;
++	m_singleStepVu0 = true;
++	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
++}
++
++void CPS2VM::StepVu1()
++{
++	if(GetStatus() == RUNNING) return;
++	m_singleStepVu1 = true;
++	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
++}
++
++void CPS2VM::Resume()
++{
++	if(m_nStatus == RUNNING) return;
++	m_mailBox.SendCall(std::bind(&CPS2VM::ResumeImpl, this), true);
++	OnRunningStateChange();
++}
++
++void CPS2VM::Pause()
++{
++	if(m_nStatus == PAUSED) return;
++	m_mailBox.SendCall(std::bind(&CPS2VM::PauseImpl, this), true);
++	OnMachineStateChange();
++	OnRunningStateChange();
++}
++
++void CPS2VM::PauseAsync()
++{
++	if(m_nStatus == PAUSED) return;
++	m_mailBox.SendCall([this]() {
++		PauseImpl();
++		OnMachineStateChange();
++		OnRunningStateChange();
++	});
++}
++
++void CPS2VM::Reset(uint32 eeRamSize, uint32 iopRamSize)
++{
++	assert(m_nStatus == PAUSED);
++	BeforeExecutableReloaded = ExecutableReloadedHandler();
++	AfterExecutableReloaded = ExecutableReloadedHandler();
++	m_eeRamSize = eeRamSize;
++	m_iopRamSize = iopRamSize;
++	ResetVM();
++}
++
++void CPS2VM::Initialize()
++{
++	m_nEnd = false;
++	m_thread = std::thread([&]() { EmuThread(); });
++	Framework::ThreadUtils::SetThreadName(m_thread, THREAD_NAME);
++}
++
++void CPS2VM::Destroy()
++{
++	m_mailBox.SendCall(std::bind(&CPS2VM::DestroyImpl, this));
++	m_thread.join();
++	DestroyVM();
++}
++
++fs::path CPS2VM::GetStateDirectoryPath()
++{
++	return CAppConfig::GetInstance().GetBasePath() / fs::path("states/");
++}
++
++fs::path CPS2VM::GenerateStatePath(unsigned int slot) const
++{
++	auto stateFileName = string_format("%s.st%d.zip", m_ee->m_os->GetExecutableName(), slot);
++	return GetStateDirectoryPath() / fs::path(stateFileName);
++}
++
++std::future<bool> CPS2VM::SaveState(const fs::path& statePath)
++{
++	auto promise = std::make_shared<std::promise<bool>>();
++	auto future = promise->get_future();
++	m_mailBox.SendCall(
++	    [this, promise, statePath]() {
++		    auto result = SaveVMState(statePath);
++		    promise->set_value(result);
++	    });
++	return future;
++}
++
++std::future<bool> CPS2VM::LoadState(const fs::path& statePath)
++{
++	auto promise = std::make_shared<std::promise<bool>>();
++	auto future = promise->get_future();
++	m_mailBox.SendCall(
++	    [this, promise, statePath]() {
++		    auto result = LoadVMState(statePath);
++		    promise->set_value(result);
++	    });
++	return future;
++}
++
++CPS2VM::CPU_UTILISATION_INFO CPS2VM::GetCpuUtilisationInfo() const
++{
++	return m_cpuUtilisation;
++}
++
++#ifdef DEBUGGER_INCLUDED
++
++#define TAGS_SECTION_TAGS ("tags")
++#define TAGS_SECTION_EE_FUNCTIONS ("ee_functions")
++#define TAGS_SECTION_EE_COMMENTS ("ee_comments")
++#define TAGS_SECTION_EE_VARIABLES ("ee_variables")
++#define TAGS_SECTION_VU1_FUNCTIONS ("vu1_functions")
++#define TAGS_SECTION_VU1_COMMENTS ("vu1_comments")
++#define TAGS_SECTION_IOP ("iop")
++#define TAGS_SECTION_IOP_FUNCTIONS ("functions")
++#define TAGS_SECTION_IOP_COMMENTS ("comments")
++#define TAGS_SECTION_IOP_VARIABLES ("variables")
++
++#define TAGS_PATH ("tags/")
++
++fs::path CPS2VM::MakeDebugTagsPackagePath(const char* packageName)
++{
++	auto tagsPath = CAppConfig::GetInstance().GetBasePath() / fs::path(TAGS_PATH);
++	Framework::PathUtils::EnsurePathExists(tagsPath);
++	auto tagsPackagePath = tagsPath / (std::string(packageName) + std::string(".tags.xml"));
++	return tagsPackagePath;
++}
++
++void CPS2VM::LoadDebugTags(const char* packageName)
++{
++	try
++	{
++		auto packagePath = MakeDebugTagsPackagePath(packageName);
++		auto stream = Framework::CreateInputStdStream(packagePath.native());
++		auto document = Framework::Xml::CParser::ParseDocument(stream);
++		auto tagsNode = document->Select(TAGS_SECTION_TAGS);
++		if(!tagsNode) return;
++		m_ee->m_EE.m_Functions.Unserialize(tagsNode, TAGS_SECTION_EE_FUNCTIONS);
++		m_ee->m_EE.m_Comments.Unserialize(tagsNode, TAGS_SECTION_EE_COMMENTS);
++		m_ee->m_EE.m_Variables.Unserialize(tagsNode, TAGS_SECTION_EE_VARIABLES);
++		m_ee->m_VU1.m_Functions.Unserialize(tagsNode, TAGS_SECTION_VU1_FUNCTIONS);
++		m_ee->m_VU1.m_Comments.Unserialize(tagsNode, TAGS_SECTION_VU1_COMMENTS);
++		{
++			auto sectionNode = tagsNode->Select(TAGS_SECTION_IOP);
++			if(sectionNode)
++			{
++				m_iop->m_cpu.m_Functions.Unserialize(sectionNode, TAGS_SECTION_IOP_FUNCTIONS);
++				m_iop->m_cpu.m_Comments.Unserialize(sectionNode, TAGS_SECTION_IOP_COMMENTS);
++				m_iop->m_cpu.m_Variables.Unserialize(sectionNode, TAGS_SECTION_IOP_VARIABLES);
++				m_iop->m_bios->LoadDebugTags(sectionNode);
++			}
++		}
++	}
++	catch(...)
++	{
++	}
++}
++
++void CPS2VM::SaveDebugTags(const char* packageName)
++{
++	try
++	{
++		auto packagePath = MakeDebugTagsPackagePath(packageName);
++		auto stream = Framework::CreateOutputStdStream(packagePath.native());
++		auto document = std::make_unique<Framework::Xml::CNode>(TAGS_SECTION_TAGS, true);
++		m_ee->m_EE.m_Functions.Serialize(document.get(), TAGS_SECTION_EE_FUNCTIONS);
++		m_ee->m_EE.m_Comments.Serialize(document.get(), TAGS_SECTION_EE_COMMENTS);
++		m_ee->m_EE.m_Variables.Serialize(document.get(), TAGS_SECTION_EE_VARIABLES);
++		m_ee->m_VU1.m_Functions.Serialize(document.get(), TAGS_SECTION_VU1_FUNCTIONS);
++		m_ee->m_VU1.m_Comments.Serialize(document.get(), TAGS_SECTION_VU1_COMMENTS);
++		{
++			auto iopNode = std::make_unique<Framework::Xml::CNode>(TAGS_SECTION_IOP, true);
++			m_iop->m_cpu.m_Functions.Serialize(iopNode.get(), TAGS_SECTION_IOP_FUNCTIONS);
++			m_iop->m_cpu.m_Comments.Serialize(iopNode.get(), TAGS_SECTION_IOP_COMMENTS);
++			m_iop->m_cpu.m_Variables.Serialize(iopNode.get(), TAGS_SECTION_IOP_VARIABLES);
++			m_iop->m_bios->SaveDebugTags(iopNode.get());
++			document->InsertNode(std::move(iopNode));
++		}
++		Framework::Xml::CWriter::WriteDocument(stream, document.get());
++	}
++	catch(...)
++	{
++	}
++}
++
++#endif
++
++//////////////////////////////////////////////////
++//Non extern callable methods
++//////////////////////////////////////////////////
++
++void CPS2VM::ValidateThreadContext()
++{
++	FRAMEWORK_MAYBE_UNUSED auto currThreadId = std::this_thread::get_id();
++	FRAMEWORK_MAYBE_UNUSED auto vmThreadId = m_thread.get_id();
++	assert(vmThreadId == std::thread::id() || currThreadId == vmThreadId);
++}
++
++void CPS2VM::CreateVM()
++{
++	m_iop = std::make_unique<Iop::CSubSystem>(true);
++	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
++
++	m_ee = std::make_unique<Ee::CSubSystem>(m_iop->m_ram, *iopOs);
++	m_OnRequestLoadExecutableConnection = m_ee->m_os->OnRequestLoadExecutable.Connect(std::bind(&CPS2VM::ReloadExecutable, this, std::placeholders::_1, std::placeholders::_2));
++	m_OnExecutableChangeConnection = m_ee->m_os->OnExecutableChange.Connect(std::bind(&CPS2VM::OnExecutableChange, this));
++	m_OnCrtModeChangeConnection = m_ee->m_os->OnCrtModeChange.Connect(std::bind(&CPS2VM::OnCrtModeChange, this));
++
++	ResetVM();
++}
++
++void CPS2VM::ResetVM()
++{
++	assert(m_eeRamSize != 0);
++	assert(m_iopRamSize != 0);
++
++	assert(m_eeRamSize <= PS2::EE_RAM_SIZE);
++	assert(m_iopRamSize <= PS2::IOP_RAM_SIZE);
++
++	m_ee->Reset(m_eeRamSize);
++	m_iop->Reset();
++
++	if(m_ee->m_gs != NULL)
++	{
++		m_ee->m_gs->Reset();
++	}
++
++	{
++		auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
++		assert(iopOs);
++
++		iopOs->Reset(m_iopRamSize, std::make_shared<Iop::CSifManPs2>(m_ee->m_sif, m_ee->m_ram, m_iop->m_ram));
++
++		iopOs->GetIoman()->RegisterDevice("rom0", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_ROM0_DIRECTORY));
++		iopOs->GetIoman()->RegisterDevice("host", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_HOST_DIRECTORY));
++		iopOs->GetIoman()->RegisterDevice("host0", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_HOST_DIRECTORY));
++		iopOs->GetIoman()->RegisterDevice("mc0", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_MC0_DIRECTORY));
++		iopOs->GetIoman()->RegisterDevice("mc1", std::make_shared<Iop::Ioman::CPreferenceDirectoryDevice>(PREF_PS2_MC1_DIRECTORY));
++		iopOs->GetIoman()->RegisterDevice("cdrom", Iop::Ioman::DevicePtr(new Iop::Ioman::COpticalMediaDevice(m_cdrom0)));
++		iopOs->GetIoman()->RegisterDevice("cdrom0", Iop::Ioman::DevicePtr(new Iop::Ioman::COpticalMediaDevice(m_cdrom0)));
++		iopOs->GetIoman()->RegisterDevice("cdrom1", Iop::Ioman::DevicePtr(new Iop::Ioman::COpticalMediaDevice(m_cdrom0)));
++		iopOs->GetIoman()->RegisterDevice("hdd0", std::make_shared<Iop::Ioman::CHardDiskDevice>());
++
++		iopOs->GetLoadcore()->SetLoadExecutableHandler(std::bind(&CPS2OS::LoadExecutable, m_ee->m_os, std::placeholders::_1, std::placeholders::_2));
++	}
++
++	CDROM0_SyncPath();
++
++	SetEeFrequencyScale(1, 1);
++
++	m_hblankTicks = m_hblankTicksTotal;
++	m_vblankTicks = m_onScreenTicksTotal;
++	m_spuUpdateTicks = m_spuUpdateTicksTotal;
++	m_inVblank = false;
++
++	m_eeExecutionTicks = 0;
++	m_iopExecutionTicks = 0;
++
++	m_currentSpuBlock = 0;
++	m_iop->m_spuCore0.SetDestinationSamplingRate(DST_SAMPLE_RATE);
++	m_iop->m_spuCore1.SetDestinationSamplingRate(DST_SAMPLE_RATE);
++
++	RegisterModulesInPadHandler();
++	m_gunListener = nullptr;
++	m_touchListener = nullptr;
++}
++
++void CPS2VM::DestroyVM()
++{
++	CDROM0_Reset();
++}
++
++bool CPS2VM::SaveVMState(const fs::path& statePath)
++{
++	if(m_ee->m_gs == NULL)
++	{
++		printf("PS2VM: GS Handler was not instancied. Cannot save state.\r\n");
++		return false;
++	}
++
++	try
++	{
++		auto stateStream = Framework::CreateOutputStdStream(statePath.native());
++		Framework::CZipArchiveWriter archive;
++
++		m_ee->SaveState(archive);
++		m_iop->SaveState(archive);
++		m_ee->m_gs->SaveState(archive);
++		SaveVmTimingState(archive);
++
++		archive.Write(stateStream);
++	}
++	catch(...)
++	{
++		return false;
++	}
++
++	return true;
++}
++
++bool CPS2VM::LoadVMState(const fs::path& statePath)
++{
++	if(m_ee->m_gs == NULL)
++	{
++		printf("PS2VM: GS Handler was not instancied. Cannot load state.\r\n");
++		return false;
++	}
++
++	try
++	{
++		auto stateStream = Framework::CreateInputStdStream(statePath.native());
++		Framework::CZipArchiveReader archive(stateStream);
++
++		try
++		{
++			m_ee->LoadState(archive);
++			m_iop->LoadState(archive);
++			m_ee->m_gs->LoadState(archive);
++			LoadVmTimingState(archive);
++
++			ReloadFrameRateLimit();
++		}
++		catch(...)
++		{
++			//Any error that occurs in the previous block is critical
++			PauseImpl();
++			throw;
++		}
++	}
++	catch(...)
++	{
++		return false;
++	}
++
++	OnMachineStateChange();
++
++	return true;
++}
++
++void CPS2VM::SaveVmTimingState(Framework::CZipArchiveWriter& archive)
++{
++	auto registerFile = std::make_unique<CRegisterStateFile>(STATE_VM_TIMING_XML);
++	registerFile->SetRegister32(STATE_VM_TIMING_VBLANK_TICKS, m_vblankTicks);
++	registerFile->SetRegister32(STATE_VM_TIMING_IN_VBLANK, m_inVblank);
++	registerFile->SetRegister32(STATE_VM_TIMING_EE_EXECUTION_TICKS, m_eeExecutionTicks);
++	registerFile->SetRegister32(STATE_VM_TIMING_IOP_EXECUTION_TICKS, m_iopExecutionTicks);
++	registerFile->SetRegister64(STATE_VM_TIMING_SPU_UPDATE_TICKS, m_spuUpdateTicks);
++	archive.InsertFile(std::move(registerFile));
++}
++
++void CPS2VM::LoadVmTimingState(Framework::CZipArchiveReader& archive)
++{
++	CRegisterStateFile registerFile(*archive.BeginReadFile(STATE_VM_TIMING_XML));
++	m_vblankTicks = registerFile.GetRegister32(STATE_VM_TIMING_VBLANK_TICKS);
++	m_inVblank = registerFile.GetRegister32(STATE_VM_TIMING_IN_VBLANK) != 0;
++	m_eeExecutionTicks = registerFile.GetRegister32(STATE_VM_TIMING_EE_EXECUTION_TICKS);
++	m_iopExecutionTicks = registerFile.GetRegister32(STATE_VM_TIMING_IOP_EXECUTION_TICKS);
++	m_spuUpdateTicks = registerFile.GetRegister64(STATE_VM_TIMING_SPU_UPDATE_TICKS);
++}
++
++void CPS2VM::PauseImpl()
++{
++	m_nStatus = PAUSED;
++}
++
++void CPS2VM::ResumeImpl()
++{
++#ifdef DEBUGGER_INCLUDED
++	m_ee->m_EE.m_executor->DisableBreakpointsOnce();
++	m_iop->m_cpu.m_executor->DisableBreakpointsOnce();
++	m_ee->m_VU1.m_executor->DisableBreakpointsOnce();
++#endif
++	m_nStatus = RUNNING;
++}
++
++void CPS2VM::DestroyImpl()
++{
++	DestroyGsHandlerImpl();
++	DestroyPadHandlerImpl();
++	DestroySoundHandlerImpl();
++	m_nEnd = true;
++}
++
++void CPS2VM::CreateGsHandlerImpl(const CGSHandler::FactoryFunction& factoryFunction)
++{
++	auto gs = m_ee->m_gs;
++	m_ee->m_gs = factoryFunction();
++	m_ee->m_gs->SetIntc(&m_ee->m_intc);
++	m_ee->m_gs->Initialize();
++	m_ee->m_gs->SendGSCall([this]() {
++		static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->AttachExceptionHandlerToThread();
++	});
++	if(gs)
++	{
++		m_ee->m_gs->Copy(gs);
++		gs->Release();
++		delete gs;
++	}
++}
++
++void CPS2VM::DestroyGsHandlerImpl()
++{
++	if(m_ee->m_gs == nullptr) return;
++	m_ee->m_gs->Release();
++	delete m_ee->m_gs;
++	m_ee->m_gs = nullptr;
++}
++
++void CPS2VM::CreatePadHandlerImpl(const CPadHandler::FactoryFunction& factoryFunction)
++{
++	m_pad = factoryFunction();
++	RegisterModulesInPadHandler();
++}
++
++void CPS2VM::DestroyPadHandlerImpl()
++{
++	if(m_pad == nullptr) return;
++	delete m_pad;
++	m_pad = nullptr;
++}
++
++void CPS2VM::CreateSoundHandlerImpl(const CSoundHandler::FactoryFunction& factoryFunction)
++{
++	m_soundHandler = factoryFunction();
++}
++
++void CPS2VM::ReloadSpuBlockCountImpl()
++{
++	ValidateThreadContext();
++	m_currentSpuBlock = 0;
++	auto spuBlockCount = CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT);
++	assert(spuBlockCount <= MAX_BLOCK_COUNT);
++	spuBlockCount = std::min<int>(spuBlockCount, MAX_BLOCK_COUNT);
++	m_spuBlockCount = spuBlockCount;
++}
++
++void CPS2VM::DestroySoundHandlerImpl()
++{
++	if(m_soundHandler == nullptr) return;
++	delete m_soundHandler;
++	m_soundHandler = nullptr;
++}
++
++void CPS2VM::UpdateEe()
++{
++#ifdef PROFILE
++	CProfilerZone profilerZone(m_eeProfilerZone);
++#endif
++
++	while(m_eeExecutionTicks > 0)
++	{
++		int executed = m_ee->ExecuteCpu(m_singleStepEe ? 1 : m_eeExecutionTicks);
++		if(m_ee->IsCpuIdle())
++		{
++			m_cpuUtilisation.eeIdleTicks += (m_eeExecutionTicks - executed);
++			executed = m_eeExecutionTicks;
++		}
++		m_cpuUtilisation.eeTotalTicks += executed;
++
++		m_ee->m_vpu0->Execute(m_singleStepVu0 ? 1 : executed);
++		m_ee->m_vpu1->Execute(m_singleStepVu1 ? 1 : executed);
++
++		m_eeExecutionTicks -= executed;
++		m_spuUpdateTicks -= (static_cast<int64>(executed) << SPU_UPDATE_TICKS_PRECISION);
++		m_ee->CountTicks(executed);
++		m_hblankTicks -= executed;
++		m_vblankTicks -= executed;
++
++#ifdef DEBUGGER_INCLUDED
++		if(m_singleStepEe || m_singleStepVu0 || m_singleStepVu1) break;
++		if(m_ee->m_EE.m_executor->MustBreak()) break;
++#endif
++	}
++}
++
++void CPS2VM::UpdateIop()
++{
++#ifdef PROFILE
++	CProfilerZone profilerZone(m_iopProfilerZone);
++#endif
++
++	while(m_iopExecutionTicks > 0)
++	{
++		int executed = m_iop->ExecuteCpu(m_singleStepIop ? 1 : m_iopExecutionTicks);
++		if(m_iop->IsCpuIdle())
++		{
++			m_cpuUtilisation.iopIdleTicks += (m_iopExecutionTicks - executed);
++			executed = m_iopExecutionTicks;
++		}
++		m_cpuUtilisation.iopTotalTicks += executed;
++
++		m_iopExecutionTicks -= executed;
++		m_iop->CountTicks(executed);
++
++#ifdef DEBUGGER_INCLUDED
++		if(m_singleStepIop) break;
++		if(m_iop->m_cpu.m_executor->MustBreak()) break;
++#endif
++	}
++}
++
++void CPS2VM::UpdateSpu()
++{
++#ifdef PROFILE
++	CProfilerZone profilerZone(m_spuProfilerZone);
++#endif
++
++	unsigned int blockOffset = (BLOCK_SIZE * m_currentSpuBlock);
++	int16* samplesSpu0 = m_samples + blockOffset;
++
++	m_iop->m_spuCore0.Render(samplesSpu0, BLOCK_SIZE);
++
++	if(m_iop->m_spuCore1.IsEnabled())
++	{
++		int16 samplesSpu1[BLOCK_SIZE];
++		m_iop->m_spuCore1.Render(samplesSpu1, BLOCK_SIZE);
++
++		for(unsigned int i = 0; i < BLOCK_SIZE; i++)
++		{
++			// Core0 output should be mixed with Core1 at volume
++			// corresponding to Core1's AVOL register values
++			int32 volume = (i % 2) ? m_iop->m_spuCore1.m_extInputVolR : m_iop->m_spuCore1.m_extInputVolL;
++			Iop::CSpuBase::MixSamples(samplesSpu0[i], volume, &samplesSpu1[i]);
++			samplesSpu0[i] = samplesSpu1[i];
++		}
++	}
++
++	m_currentSpuBlock++;
++	if(m_currentSpuBlock == m_spuBlockCount)
++	{
++		if(m_soundHandler)
++		{
++			m_soundHandler->RecycleBuffers();
++			m_soundHandler->Write(m_samples, BLOCK_SIZE * m_spuBlockCount, DST_SAMPLE_RATE);
++		}
++		m_currentSpuBlock = 0;
++	}
++}
++
++void CPS2VM::CDROM0_SyncPath()
++{
++	//TODO: Check if there's an m_cdrom0 already
++	//TODO: Check if files are linked to this m_cdrom0 too and do something with them
++
++	CDROM0_Reset();
++
++	auto path = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_CDROM0_PATH);
++	if(!path.empty())
++	{
++		try
++		{
++			m_cdrom0 = DiskUtils::CreateOpticalMediaFromPath(path);
++			SetIopOpticalMedia(m_cdrom0.get());
++		}
++		catch(const std::exception& Exception)
++		{
++			printf("PS2VM: Error mounting cdrom0 device: %s\r\n", Exception.what());
++		}
++	}
++}
++
++void CPS2VM::CDROM0_Reset()
++{
++	SetIopOpticalMedia(nullptr);
++	m_cdrom0.reset();
++}
++
++void CPS2VM::SetIopOpticalMedia(COpticalMedia* opticalMedia)
++{
++	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
++	assert(iopOs);
++
++	iopOs->GetCdvdfsv()->SetOpticalMedia(opticalMedia);
++	iopOs->GetCdvdman()->SetOpticalMedia(opticalMedia);
++}
++
++void CPS2VM::RegisterModulesInPadHandler()
++{
++	if(m_pad == nullptr) return;
++
++	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
++	assert(iopOs);
++
++	m_pad->RemoveAllListeners();
++	m_pad->InsertListener(iopOs->GetPadman());
++	m_pad->InsertListener(&m_iop->m_sio2);
++
++	{
++		auto device = iopOs->GetUsbd()->GetDevice<Iop::CBuzzerUsbDevice>();
++		device->SetPadHandler(m_pad);
++	}
++}
++
++void CPS2VM::ReloadExecutable(const char* executablePath, const CPS2OS::ArgumentList& arguments)
++{
++	{
++		//SPU RAM is not cleared by a LoadExecPS2 operation, we must keep its contents
++		//Deus Ex uses SPU RAM to keep game state in between executable reloads
++		auto savedSpuRam = std::vector<uint8>(PS2::SPU_RAM_SIZE);
++		memcpy(savedSpuRam.data(), m_iop->m_spuRam, PS2::SPU_RAM_SIZE);
++		ResetVM();
++		memcpy(m_iop->m_spuRam, savedSpuRam.data(), PS2::SPU_RAM_SIZE);
++	}
++	if(BeforeExecutableReloaded)
++	{
++		BeforeExecutableReloaded(this);
++	}
++	m_ee->m_os->BootFromVirtualPath(executablePath, arguments);
++	if(AfterExecutableReloaded)
++	{
++		AfterExecutableReloaded(this);
++	}
++}
++
++void CPS2VM::OnExecutableChange()
++{
++	CGameConfig::ApplyGameConfig(*this);
++}
++
++void CPS2VM::OnCrtModeChange()
++{
++	ReloadFrameRateLimit();
++}
++
++void CPS2VM::EmuThread()
++{
++	CreateVM();
++	fesetround(FE_TOWARDZERO);
++	FpUtils::SetDenormalHandlingMode();
++	CProfiler::GetInstance().SetWorkThread();
++#ifdef __ANDROID__
++	JNIEnv* env = nullptr;
++	Framework::CJavaVM::AttachCurrentThread(&env, THREAD_NAME);
++#endif
++#ifdef PROFILE
++	CProfilerZone profilerZone(m_otherProfilerZone);
++#endif
++	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->AddExceptionHandler();
++	m_frameLimiter.BeginFrame();
++	while(1)
++	{
++		while(m_mailBox.IsPending())
++		{
++			m_mailBox.ReceiveCall();
++		}
++		if(m_nEnd) break;
++		if(m_nStatus == PAUSED)
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		}
++		if(m_nStatus == RUNNING)
++		{
++			if(m_spuUpdateTicks <= 0)
++			{
++				PERF_SCOPE(SPU);
++				UpdateSpu();
++				m_spuUpdateTicks += m_spuUpdateTicksTotal;
++			}
++
++			{
++				if(m_hblankTicks <= 0)
++				{
++					m_hblankTicks += m_hblankTicksTotal;
++					if(m_ee->m_gs)
++					{
++						m_ee->m_gs->SetHBlank();
++					}
++				}
++
++				//Check vblank stuff
++				if(m_vblankTicks <= 0)
++				{
++					m_inVblank = !m_inVblank;
++					if(m_inVblank)
++					{
++						m_vblankTicks += m_vblankTicksTotal;
++						m_ee->NotifyVBlankStart();
++						m_iop->NotifyVBlankStart();
++
++						if(m_ee->m_gs != NULL)
++						{
++#ifdef PROFILE
++							CProfilerZone profilerZone(m_gsSyncProfilerZone);
++#endif
++							PERF_SCOPE(GSWAIT);
++							m_ee->m_gs->SetVBlank();
++						}
++
++						if(m_pad != NULL)
++						{
++							m_pad->Update(m_ee->m_ram);
++						}
++#ifdef PROFILE
++						//Finish up profile
++						CProfiler::GetInstance().CountCurrentZone();
++#endif
++						OnNewFrame();
++#ifdef PROFILE
++						CProfiler::GetInstance().Reset();
++#endif
++						m_cpuUtilisation = CPU_UTILISATION_INFO();
++					}
++					else
++					{
++						m_vblankTicks += m_onScreenTicksTotal;
++						m_ee->NotifyVBlankEnd();
++						m_iop->NotifyVBlankEnd();
++						if(m_ee->m_gs != NULL)
++						{
++							m_ee->m_gs->ResetVBlank();
++						}
++						{
++							PERF_SCOPE(LIMITER);
++							m_frameLimiter.EndFrame();
++						}
++#ifdef __EMSCRIPTEN__
++						PerfStats::EndFrame();
++#endif
++						m_frameLimiter.BeginFrame();
++					}
++				}
++
++				m_eeExecutionTicks += m_eeTickStep;
++				m_iopExecutionTicks += m_iopTickStep;
++
++				{
++					PERF_SCOPE(EE);
++					UpdateEe();
++				}
++				{
++					PERF_SCOPE(IOP);
++					UpdateIop();
++				}
++			}
++#ifdef DEBUGGER_INCLUDED
++			if(
++			    m_ee->m_EE.m_executor->MustBreak() ||
++			    m_iop->m_cpu.m_executor->MustBreak() ||
++			    m_ee->m_VU1.m_executor->MustBreak() ||
++			    m_singleStepEe || m_singleStepIop || m_singleStepVu0 || m_singleStepVu1)
++			{
++				m_nStatus = PAUSED;
++				m_singleStepEe = false;
++				m_singleStepIop = false;
++				m_singleStepVu0 = false;
++				m_singleStepVu1 = false;
++				OnRunningStateChange();
++				OnMachineStateChange();
++			}
++#endif
++		}
++	}
++	static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get())->RemoveExceptionHandler();
++#ifdef __ANDROID__
++	Framework::CJavaVM::DetachCurrentThread();
++#endif
++}
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
-index e990a2e..08db60e 100644
+index e990a2e..e02f297 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
 +++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
 @@ -203,11 +203,14 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
@@ -462,7 +2772,7 @@ index e990a2e..08db60e 100644
  	}
  	else if(foundSrc && !foundDest)
  	{
-@@ -2234,17 +2485,108 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
+@@ -2234,17 +2485,177 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
  				for(uint32 x = 0; x < trxReg.nRRW; x++)
  				{
  					auto pixel = imgbuffer.GetPixel(x, y);
@@ -478,9 +2788,9 @@ index e990a2e..08db60e 100644
 +		//Neither end only lives on the GPU: do the copy in GS memory
 +		CopyVram(bltBuf, copyReg, copyPos);
 +		ProcessTransferToVram(true);
- 	}
- }
- 
++	}
++}
++
 +template <typename SrcIndexor, typename DstIndexor>
 +static void CopyVramPixels(uint8* ram, const CGSHandler::BITBLTBUF& bltBuf, const CGSHandler::TRXREG& reg, const CGSHandler::TRXPOS& pos, uint32 shift = 0, uint32 mask = ~0U)
 +{
@@ -518,7 +2828,76 @@ index e990a2e..08db60e 100644
 +	case PSMT8: CopyVramPixels<CGsPixelFormats::CPixelIndexorPSMT8, CGsPixelFormats::CPixelIndexorPSMT8>(m_pRAM, bltBuf, reg, pos); break;
 +	case PSMT4: CopyVramPixels<CGsPixelFormats::CPixelIndexorPSMT4, CGsPixelFormats::CPixelIndexorPSMT4>(m_pRAM, bltBuf, reg, pos); break;
 +	default: break;
+ 	}
+ }
+ 
++//Brings what was drawn on the GPU side to GS memory (for save states)
++void CGSH_OpenGL::SyncMemoryCache()
++{
++	FlushVertexBuffer();
++	m_renderState.isValid = false;
++	m_validGlState = 0;
++	static const uint32 height = 448;
++	std::vector<uint32> pixels;
++	for(const auto& framebuffer : m_framebuffers)
++	{
++		//Small buffers are usually shared with textures
++		if(!framebuffer->m_drawn || (framebuffer->m_width < 512)) continue;
++		CommitFramebufferDirtyPages(framebuffer, 0, height);
++		pixels.resize(framebuffer->m_width * height);
++		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->m_framebuffer);
++		glReadPixels(0, 0, framebuffer->m_width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
++		auto writePixels = [&](auto indexor, auto convert) {
++			for(uint32 y = 0; y < height; y++)
++			{
++				for(uint32 x = 0; x < framebuffer->m_width; x++)
++				{
++					auto address = indexor.GetPixelAddress(x, y);
++					if((reinterpret_cast<uint8*>(address) + 4) > (m_pRAM + RAMSIZE)) continue;
++					convert(address, pixels[x + (y * framebuffer->m_width)]);
++				}
++			}
++		};
++		uint32 colorMask = (framebuffer->m_alphaDrawn && (framebuffer->m_psm == PSMCT32)) ? 0xFFFFFFFF : 0x00FFFFFF;
++		auto convert32 = [&](uint32* address, uint32 pixel) {
++			pixel = (pixel & 0x00FFFFFF) | (static_cast<uint32>(FbAlphaToGs(static_cast<uint8>(pixel >> 24))) << 24);
++			*address = (*address & ~colorMask) | (pixel & colorMask);
++		};
++		auto convert16 = [](uint16* address, uint32 pixel) {
++			*address = static_cast<uint16>(((pixel >> 3) & 0x1F) | (((pixel >> 11) & 0x1F) << 5) | (((pixel >> 19) & 0x1F) << 10) | (((pixel >> 31) & 1) << 15));
++		};
++		uint32 bufWidth = framebuffer->m_width / 64;
++		switch(framebuffer->m_psm)
++		{
++		case PSMCT32:
++		case PSMCT24:
++			writePixels(CGsPixelFormats::CPixelIndexorPSMCT32(m_pRAM, framebuffer->m_basePtr, bufWidth), convert32);
++			break;
++		case PSMCT16:
++			writePixels(CGsPixelFormats::CPixelIndexorPSMCT16(m_pRAM, framebuffer->m_basePtr, bufWidth), convert16);
++			break;
++		case PSMCT16S:
++			//Often shares its place with a depth buffer
++			break;
++		}
 +	}
++}
++
++//GS memory was replaced: forget everything that was built from it
++void CGSH_OpenGL::WriteBackMemoryCache()
++{
++	m_vertexBuffer.clear();
++	m_renderState.isValid = false;
++	m_validGlState = 0;
++	m_uniformsUploaded = false;
++	m_framebuffers.clear();
++	m_depthbuffers.clear();
++	m_textureCache.Flush();
++	PalCache_Flush();
++	m_textureParams.clear();
++	m_nVtxCount = 0;
++	m_pendingPrim = true;
++	m_pendingPrimValue = m_nReg[GS_REG_PRIM];
 +}
 +
 +// [base, width, height, psm] + RGBA pixels for each framebuffer
@@ -573,7 +2952,7 @@ index e990a2e..08db60e 100644
  void CGSH_OpenGL::ProcessClutTransfer(uint32 csa, uint32)
  {
  	FlushVertexBuffer();
-@@ -2495,14 +2837,7 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
+@@ -2495,14 +2906,7 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
  {
  	auto texFormat = GetTextureFormatInfo(framebuffer->m_psm);
  
@@ -589,7 +2968,7 @@ index e990a2e..08db60e 100644
  	((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr,
  	                                                  framebuffer->m_width / 64, 0, 0, framebuffer->m_width, framebuffer->m_height);
  	CHECKGLERROR();
-@@ -2520,38 +2855,10 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
+@@ -2520,38 +2924,10 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
  
  void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer, unsigned int minY, unsigned int maxY)
  {
@@ -628,7 +3007,7 @@ index e990a2e..08db60e 100644
  	while(cachedArea.HasDirtyPages())
  	{
  		auto dirtyRect = cachedArea.GetDirtyPageRect();
-@@ -2583,7 +2890,9 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
+@@ -2583,7 +2959,9 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
  		}
  
  		m_validGlState &= ~(GLSTATE_SCISSOR | GLSTATE_FRAMEBUFFER | GLSTATE_TEXTURE);
@@ -639,7 +3018,7 @@ index e990a2e..08db60e 100644
  
  		((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr, framebuffer->m_width / 64,
  		                                                  texX, texY, texWidth, texHeight);
-@@ -2597,6 +2906,8 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
+@@ -2597,6 +2975,8 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
  		CHECKGLERROR();
  	}
  
@@ -649,7 +3028,7 @@ index e990a2e..08db60e 100644
  	//covering an area that might be used later on
  	cachedArea.ClearDirtyPages();
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.h b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
-index 290deb7..e71b9c6 100644
+index 290deb7..edaac99 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL.h
 +++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
 @@ -1,7 +1,9 @@
@@ -703,7 +3082,7 @@ index 290deb7..e71b9c6 100644
  	};
  
  	struct TEXTUREFORMAT_INFO
-@@ -348,7 +360,28 @@ private:
+@@ -348,7 +360,30 @@ private:
  	void FlushVertexBuffer();
  	void DoRenderPass();
  
@@ -718,6 +3097,8 @@ index 290deb7..e71b9c6 100644
 +	bool DrawPointToRam();
 +	uint32 m_lastPointPage = ~0U;
 +	void CopyVram(const BITBLTBUF&, const TRXREG&, const TRXPOS&);
++	void SyncMemoryCache() override;
++	void WriteBackMemoryCache() override;
 +	void DumpFramebuffers(std::vector<uint8>&) override;
 +	void RestoreFramebuffers(const uint8*, uint32) override;
 +	void SnapshotFramebuffer(const FramebufferPtr&, int32, int32, int32, int32);
@@ -733,7 +3114,7 @@ index 290deb7..e71b9c6 100644
  	void DrawToDepth(unsigned int, uint64);
  
  	void SetRenderingContext(uint64);
-@@ -427,6 +460,8 @@ private:
+@@ -427,6 +462,8 @@ private:
  	Framework::OpenGl::CVertexArray m_copyToFbVertexArray;
  	GLint m_copyToFbSrcPositionUniform = -1;
  	GLint m_copyToFbSrcSizeUniform = -1;
@@ -742,7 +3123,7 @@ index 290deb7..e71b9c6 100644
  
  	TextureCache m_textureCache;
  	PaletteList m_paletteCache;
-@@ -471,6 +506,10 @@ private:
+@@ -471,6 +508,10 @@ private:
  	uint32 m_validGlState = 0;
  	VERTEXPARAMS m_vertexParams;
  	FRAGMENTPARAMS m_fragmentParams;
@@ -859,10 +3240,26 @@ index 01a1217..c5284de 100644
  	if(texInfo.textureHandle != 0)
  	{
 diff --git a/Source/gs/GSHandler.cpp b/Source/gs/GSHandler.cpp
-index 57e58ba..300e3fb 100644
+index 57e58ba..dd47ddb 100644
 --- a/Source/gs/GSHandler.cpp
 +++ b/Source/gs/GSHandler.cpp
-@@ -347,6 +347,114 @@ void CGSHandler::TriggerFrameDump(const FrameDumpCallback& frameDumpCallback)
+@@ -260,6 +260,7 @@ void CGSHandler::SaveState(Framework::CZipArchiveWriter& archive)
+ 
+ 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_RAM, GetRam(), RAMSIZE));
+ 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_REGS, m_nReg, sizeof(uint64) * CGSHandler::REGISTER_MAX));
++	archive.InsertFile(std::make_unique<CMemoryStateFile>("gs/clut", m_pCLUT, CLUTSIZE));
+ 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_TRXCTX, &m_trxCtx, sizeof(TRXCONTEXT)));
+ 
+ 	{
+@@ -288,6 +289,7 @@ void CGSHandler::LoadState(Framework::CZipArchiveReader& archive)
+ 	archive.BeginReadFile(STATE_RAM)->Read(GetRam(), RAMSIZE);
+ 	archive.BeginReadFile(STATE_REGS)->Read(m_nReg, sizeof(uint64) * CGSHandler::REGISTER_MAX);
+ 	archive.BeginReadFile(STATE_TRXCTX)->Read(&m_trxCtx, sizeof(TRXCONTEXT));
++	archive.BeginReadFile("gs/clut")->Read(m_pCLUT, CLUTSIZE);
+ 
+ 	{
+ 		CRegisterStateFile registerFile(*archive.BeginReadFile(STATE_PRIVREGS));
+@@ -347,6 +349,114 @@ void CGSHandler::TriggerFrameDump(const FrameDumpCallback& frameDumpCallback)
  #endif
  }
  
@@ -977,7 +3374,7 @@ index 57e58ba..300e3fb 100644
  void CGSHandler::UpdateFrameDumpState()
  {
  #ifdef DEBUGGER_INCLUDED
-@@ -587,6 +695,7 @@ void CGSHandler::MarkNewFrame()
+@@ -587,6 +697,7 @@ void CGSHandler::MarkNewFrame()
  	OnNewFrame(m_drawCallCount);
  	m_drawCallCount = 0;
  	UpdateFrameDumpState();
@@ -985,7 +3382,7 @@ index 57e58ba..300e3fb 100644
  #if LOGGING_ENABLED
  	CLog::GetInstance().Print(LOG_NAME, "Frame Done.\r\n---------------------------------------------------------------------------------\r\n");
  #endif
-@@ -641,6 +750,7 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
+@@ -641,6 +752,7 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
  			    m_frameDump->AddImagePacket(imageData, length);
  		    }
  #endif
@@ -993,7 +3390,7 @@ index 57e58ba..300e3fb 100644
  		    FeedImageDataImpl(imageData, length);
  		    delete[] imageData;
  	    });
-@@ -672,6 +782,12 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
+@@ -672,6 +784,12 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
  		    });
  	}
  #endif
@@ -1055,7 +3452,7 @@ index 7a805ae..77739ec 100644
  
  		for(unsigned int i = 0; i < pageCount; i++)
 diff --git a/Source/ui_js/CMakeLists.txt b/Source/ui_js/CMakeLists.txt
-index cf3518e..f1c5142 100644
+index cf3518e..87237fa 100644
 --- a/Source/ui_js/CMakeLists.txt
 +++ b/Source/ui_js/CMakeLists.txt
 @@ -53,17 +53,18 @@ target_link_libraries(Play PUBLIC ${UI_JS_PROJECT_LIBS})
@@ -1073,7 +3470,7 @@ index cf3518e..f1c5142 100644
  #target_link_options(Play PRIVATE "-sASSERTIONS=2")
  target_link_options(Play PRIVATE "-sEXPORT_NAME=Play")
 -target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=2")
-+target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=4")
++target_link_options(Play PRIVATE "-sPTHREAD_POOL_SIZE=6")
  target_link_options(Play PRIVATE "-sWASM_BIGINT")
  target_link_options(Play PRIVATE "-sOFFSCREEN_FRAMEBUFFER=1")
  target_link_options(Play PRIVATE "-sENVIRONMENT=web,worker")
@@ -1156,17 +3553,18 @@ index 68eb2cc..997eb19 100644
 +	bool m_ownContext = false;
  };
 diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
-index 999e24c..d4cd078 100644
+index 999e24c..74a9a9c 100644
 --- a/Source/ui_js/Main.cpp
 +++ b/Source/ui_js/Main.cpp
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,7 @@
  #include <cstdio>
 +#include <atomic>
++#include "PerfStats.h"
 +#include <thread>
  #include <emscripten/bind.h>
  #include "Ps2VmJs.h"
  #include "GSH_OpenGLJs.h"
-@@ -13,6 +15,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
+@@ -13,6 +16,7 @@ CGSHandler::NewFrameEvent::Connection g_gsNewFrameConnection;
  EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_context = 0;
  std::shared_ptr<CInputProviderEmscripten> g_inputProvider;
  CSH_OpenAL* g_soundHandler = nullptr;
@@ -1174,7 +3572,7 @@ index 999e24c..d4cd078 100644
  
  int main(int argc, const char** argv)
  {
-@@ -38,19 +41,37 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
+@@ -38,19 +42,37 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
  	return true;
  }
  
@@ -1214,7 +3612,7 @@ index 999e24c..d4cd078 100644
  
  	{
  		//Size here needs to match the size of the canvas in HTML file.
-@@ -139,10 +160,51 @@ void clearStats()
+@@ -139,10 +161,65 @@ void clearStats()
  	CStatsManager::GetInstance().ClearStats();
  }
  
@@ -1237,6 +3635,20 @@ index 999e24c..d4cd078 100644
 +}
 +extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMachine->GetGSHandler()->GetCapture().data(); }
 +extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
++
++extern "C" EMSCRIPTEN_KEEPALIVE const double* perfData() { return reinterpret_cast<const double*>(&PerfStats::g_data); }
++
++//1: working, 2: done, 3: failed
++static std::atomic<int> g_stateStatus{0};
++extern "C" EMSCRIPTEN_KEEPALIVE int stateStatus() { return g_stateStatus; }
++extern "C" EMSCRIPTEN_KEEPALIVE void stateRun(int load)
++{
++	g_stateStatus = 1;
++	std::thread([load]() {
++		auto result = load ? g_virtualMachine->LoadState("/work/state.zip") : g_virtualMachine->SaveState("/work/state.zip");
++		g_stateStatus = result.get() ? 2 : 3;
++	}).detach();
++}
 +
 +static std::vector<uint8> g_replay;
 +static std::atomic<int> g_replayDone{0};
@@ -1278,3 +3690,99 @@ diff --git a/deps/Dependencies b/deps/Dependencies
 @@ -1 +1 @@
 -Subproject commit 8a5f6b1dea0b888b5a42b821e79470142bbea4e3
 +Subproject commit 8a5f6b1dea0b888b5a42b821e79470142bbea4e3-dirty
+diff --git a/Source/PerfStats.h b/Source/PerfStats.h
+new file mode 100644
+index 0000000..1468050
+--- /dev/null
++++ b/Source/PerfStats.h
+@@ -0,0 +1,51 @@
++#pragma once
++//Lightweight timing counters read by the web page (see ui_js/Main.cpp)
++#ifdef __EMSCRIPTEN__
++#include <atomic>
++#include <emscripten.h>
++#include "Types.h"
++namespace PerfStats
++{
++	enum ITEM { EE, IOP, SPU, GSWAIT, LIMITER, DISC, COMPILE, ITEM_COUNT };
++	struct DATA
++	{
++		double time[ITEM_COUNT];  //ms, total since start
++		double compileCount;
++		double discMisses;
++		double slowCount;         //index of the next slot
++		double slow[32][ITEM_COUNT + 4]; //when, length, blocks compiled, disc misses, time per item
++	};
++	inline DATA g_data = {};
++	struct SCOPE
++	{
++		SCOPE(ITEM item) : item(item), start(emscripten_get_now()) {}
++		~SCOPE() { g_data.time[item] += emscripten_get_now() - start; }
++		ITEM item;
++		double start;
++	};
++	inline void EndFrame()
++	{
++		static double lastTime = 0;
++		static DATA last = {};
++		double now = emscripten_get_now();
++		double length = now - lastTime;
++		if((lastTime != 0) && (length > 34) && (length < 5000))
++		{
++			auto slot = g_data.slow[static_cast<uint32>(g_data.slowCount) % 32];
++			slot[0] = now;
++			slot[1] = length;
++			slot[2] = g_data.compileCount - last.compileCount;
++			slot[3] = g_data.discMisses - last.discMisses;
++			for(int i = 0; i < ITEM_COUNT; i++) slot[4 + i] = g_data.time[i] - last.time[i];
++			g_data.slowCount += 1;
++		}
++		lastTime = now;
++		for(int i = 0; i < ITEM_COUNT; i++) last.time[i] = g_data.time[i];
++		last.compileCount = g_data.compileCount;
++		last.discMisses = g_data.discMisses;
++	}
++}
++#define PERF_SCOPE(item) PerfStats::SCOPE perfScope##item(PerfStats::item)
++#else
++#define PERF_SCOPE(item)
++#endif
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 836114a..bb0cddf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -255,6 +255,6 @@ if(EMSCRIPTEN)
+ 	target_link_options(CodeGenTestSuite PRIVATE "-sWASM_BIGINT")
+ 	target_link_options(CodeGenTestSuite PRIVATE "-sEXPORTED_FUNCTIONS=['_main', '_CCrc32Test_GetNextByte', '_CCrc32Test_GetTableValue', '_CCall64Test_Add64', '_CCall64Test_Sub64', '_CCall64Test_AddMul64', '_CCall64Test_AddMul64_2', '_RegAllocTempTest_DummyFunction']")
+ 	target_link_options(CodeGenTestSuite PRIVATE "-sALLOW_TABLE_GROWTH")
+-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions")
+-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread")
++	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fwasm-exceptions")
++	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pthread -msimd128")
+ endif()
+diff --git a/src/MemoryFunction.cpp b/src/MemoryFunction.cpp
+index 73a3dab..5c78901 100644
+--- a/src/MemoryFunction.cpp
++++ b/src/MemoryFunction.cpp
+@@ -44,7 +44,7 @@
+ #include <sys/mman.h>
+ #include <pthread.h>
+ #elif defined(MEMFUNC_USE_WASM)
+-EM_JS_DEPS(WasmMemoryFunction, "$addFunction,$removeFunction");
++EM_JS_DEPS(WasmMemoryFunction, "$addFunction,$removeFunction,$freeTableIndexes,$wasmTable");
+ EM_JS(int, WasmCreateFunction, (emscripten::EM_VAL moduleHandle),
+ {
+ 	let module = Emval.toValue(moduleHandle);
+@@ -55,6 +55,12 @@ EM_JS(int, WasmCreateFunction, (emscripten::EM_VAL moduleHandle),
+ 		}
+ 	});
+ 	let fct = moduleInstance.exports.codeGenFunc;
++	if(!freeTableIndexes.length)
++	{
++		//Growing the table one slot at a time is slow
++		let first = wasmTable.grow(1024);
++		for(let i = 1023; i >= 0; i--) freeTableIndexes.push(first + i);
++	}
+ 	let fctId = addFunction(fct, 'vi');
+ 	return fctId;
+ });

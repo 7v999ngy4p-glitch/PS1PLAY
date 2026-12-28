@@ -17,13 +17,15 @@ button{font:inherit;color:inherit;background:#27313c;border:1px solid #3a4856;bo
 #load{position:absolute;inset:0;display:grid;place-items:center;text-align:center;white-space:pre-line;z-index:3;pointer-events:none;padding:20px}
 #log{position:fixed;inset:0;background:#101418;z-index:20;overflow:auto;padding:calc(env(safe-area-inset-top) + 14px) 14px 30px}#log pre{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,Menlo,monospace;user-select:text;-webkit-user-select:text}
 a{color:#f2b04b}
+#save{position:fixed;inset:0;background:#101418;z-index:20;overflow:auto;padding:calc(env(safe-area-inset-top) + 14px) 14px 30px}#slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;margin:14px 0}.slot{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:#1a2129;border-radius:10px;padding:10px}.slot>div,.slot .pic{grid-column:1/-1}.pic{width:100%;aspect-ratio:4/3;background:#000;border-radius:6px;object-fit:cover}
+#toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 60px);transform:translateX(-50%);background:#000c;border-radius:8px;padding:8px 16px;z-index:30;pointer-events:none}
 </style></head><body>
 <main id="home">
   <h1>PS2お試し</h1>
   <p>PS2のゲームを1本起動して、この端末でどのくらいの速さで動くかを見るための試作です。</p>
-  <p class="dim">セーブはまだできません。閉じると最初からになります。</p>
   <button id="pick">ゲーム(ISO)を選ぶ</button><input type="file" id="in" hidden>
   <p id="file" class="dim">自分のディスクから吸い出したISOを選んでください。iPhone・iPadで選べないときは、ファイル名の最後を .iso から .bin に変えると選べることがあります。吸い出しには <a href="ps2dump.zip">PS2吸い出し(Windows用)</a> が使えます。</p>
+  <button id="cont" class="pri" hidden>続きから</button>
   <button id="go" class="pri" disabled>スタート</button>
   <button id="test">動作テスト(ゲームなしで確認)</button>
   <p id="msg" role="status" class="dim"></p>
@@ -31,8 +33,10 @@ a{color:#f2b04b}
 <section id="play" hidden>
   <canvas id="outputCanvas" width="640" height="480" tabindex="0"></canvas>
   <div id="load"></div><div id="pad"></div>
-  <div id="bar"><button id="back">終わる</button><button id="rec">記録</button><button id="cap">画面データ</button><button id="snd" hidden>🔇 音を出す</button><span id="fps"></span></div>
+  <div id="bar"><button id="back">終わる</button><button id="sv">セーブ</button><button id="rec">記録</button><button id="cap">画面データ</button><button id="snd" hidden>🔇 音を出す</button><span id="fps"></span></div>
 </section>
+<div id="toast" role="status" hidden></div>
+<section id="save" hidden><button id="svc">閉じる</button><div id="slots"></div><p class="dim">その瞬間の状態を丸ごと残します。ゲームの中のセーブも、この端末に残ります。</p></section>
 <section id="log" hidden><button id="cp">コピー</button> <button id="cl">閉じる</button><pre id="lt"></pre></section>
 <script>window.PSLog=function(m){(window.__l=window.__l||[]).push(String(m))}</script>
 <script src="../portable/shared.js"></script><script src="Play.js"></script><script src="app.js"></script>
