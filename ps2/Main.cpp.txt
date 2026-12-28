@@ -74,6 +74,11 @@ extern "C" void initVm(int useWorkerContext)
 
 extern "C" EMSCRIPTEN_KEEPALIVE int gsReady() { return g_gsReady ? 1 : 0; }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void setPowerSave(int enabled)
+{
+	if(auto gs = g_virtualMachine->GetGSHandler()) gs->m_skipRepeats = (enabled != 0);
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE uint8* soundRing() { return reinterpret_cast<uint8*>(&g_soundRing); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void initVm2(int useSoundRing)

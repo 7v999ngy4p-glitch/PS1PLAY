@@ -397,10 +397,21 @@ index 0000000..0efed60
 +	}
 +}
 diff --git a/Source/FrameLimiter.cpp b/Source/FrameLimiter.cpp
-index 0d050fa..8be8d53 100644
+index 0d050fa..6b10bf9 100644
 --- a/Source/FrameLimiter.cpp
 +++ b/Source/FrameLimiter.cpp
-@@ -33,6 +33,32 @@ void CFrameLimiter::EndFrame()
+@@ -1,6 +1,10 @@
+ #include "FrameLimiter.h"
+ #include <cassert>
+ #include <thread>
++#include <algorithm>
++#ifdef __EMSCRIPTEN__
++#include <emscripten/threading.h>
++#endif
+ 
+ CFrameLimiter::CFrameLimiter()
+ {
+@@ -33,6 +37,41 @@ void CFrameLimiter::EndFrame()
  {
  	assert(m_frameStarted);
  
@@ -416,12 +427,21 @@ index 0d050fa..8be8d53 100644
 +			//Too far (paused, loading), start over
 +			m_deadline = now;
 +		}
-+		while(now < m_deadline)
++		//Sleep once and don't mind being a bit off: spinning or waking up all the time makes portable devices hot.
++		//Some browsers have very coarse timers though, in that case finish by spinning.
++		while(1)
 +		{
-+			//Short sleeps can last several milliseconds in a browser, so only sleep when there's enough time left
-+			if((m_deadline - now) > std::chrono::microseconds(2500))
++			auto left = std::chrono::duration<double, std::milli>(m_deadline - now).count();
++			if(left < 0.4) break;
++			bool coarse = m_sleepError > 2.5;
++			if(!coarse || (left > 2.5))
 +			{
-+				std::this_thread::sleep_for(std::chrono::microseconds(500));
++				double request = coarse ? 0.5 : (left - 0.2);
++				uint32 dummy = 0;
++				emscripten_futex_wait(&dummy, 0, request);
++				auto after = std::chrono::high_resolution_clock::now();
++				double error = std::chrono::duration<double, std::milli>(after - now).count() - request;
++				if(!coarse) m_sleepError += (std::max(error, 0.0) - m_sleepError) * 0.05;
 +			}
 +			now = std::chrono::high_resolution_clock::now();
 +		}
@@ -433,7 +453,7 @@ index 0d050fa..8be8d53 100644
  	//Add current frame time to array
  	{
  		auto currentFrameTime = std::chrono::high_resolution_clock::now();
-@@ -59,7 +85,7 @@ void CFrameLimiter::EndFrame()
+@@ -59,7 +98,7 @@ void CFrameLimiter::EndFrame()
  			SetWaitableTimer(m_timer, &ft, 0, NULL, NULL, 0);
  			WaitForSingleObject(m_timer, INFINITE);
  		}
@@ -443,14 +463,15 @@ index 0d050fa..8be8d53 100644
  		auto currentTime = std::chrono::high_resolution_clock::now();
  		auto targetTime = currentTime + delay;
 diff --git a/Source/FrameLimiter.h b/Source/FrameLimiter.h
-index 36e8b93..6f6f903 100644
+index 36e8b93..21d25ac 100644
 --- a/Source/FrameLimiter.h
 +++ b/Source/FrameLimiter.h
-@@ -32,6 +32,7 @@ private:
+@@ -32,6 +32,8 @@ private:
  	std::chrono::microseconds m_minFrameDuration = std::chrono::microseconds(0);
  	bool m_frameStarted = false;
  	TimePoint m_lastFrameTime;
 +	TimePoint m_deadline;
++	double m_sleepError = 0; //average, in ms
  
  #ifdef _WIN32
  	HANDLE m_timer = 0;
@@ -4961,10 +4982,17 @@ index 0000000..ed9ec12
 +#define glDisable GlStateCache::Disable
 +#endif
 diff --git a/Source/gs/GSHandler.cpp b/Source/gs/GSHandler.cpp
-index 57e58ba..0a79797 100644
+index 57e58ba..b10f50e 100644
 --- a/Source/gs/GSHandler.cpp
 +++ b/Source/gs/GSHandler.cpp
-@@ -8,6 +8,7 @@
+@@ -1,3 +1,6 @@
++#include <list>
++#include <tuple>
++#include <cstring>
+ #include <stdio.h>
+ #include <string.h>
+ #include <functional>
+@@ -8,6 +11,7 @@
  #include "../FrameDump.h"
  #include "../ee/INTC.h"
  #include "GSHandler.h"
@@ -4972,7 +5000,7 @@ index 57e58ba..0a79797 100644
  #include "GsPixelFormats.h"
  #include "string_format.h"
  #include "ThreadUtils.h"
-@@ -260,6 +261,7 @@ void CGSHandler::SaveState(Framework::CZipArchiveWriter& archive)
+@@ -260,6 +264,7 @@ void CGSHandler::SaveState(Framework::CZipArchiveWriter& archive)
  
  	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_RAM, GetRam(), RAMSIZE));
  	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_REGS, m_nReg, sizeof(uint64) * CGSHandler::REGISTER_MAX));
@@ -4980,7 +5008,7 @@ index 57e58ba..0a79797 100644
  	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_TRXCTX, &m_trxCtx, sizeof(TRXCONTEXT)));
  
  	{
-@@ -288,6 +290,7 @@ void CGSHandler::LoadState(Framework::CZipArchiveReader& archive)
+@@ -288,6 +293,7 @@ void CGSHandler::LoadState(Framework::CZipArchiveReader& archive)
  	archive.BeginReadFile(STATE_RAM)->Read(GetRam(), RAMSIZE);
  	archive.BeginReadFile(STATE_REGS)->Read(m_nReg, sizeof(uint64) * CGSHandler::REGISTER_MAX);
  	archive.BeginReadFile(STATE_TRXCTX)->Read(&m_trxCtx, sizeof(TRXCONTEXT));
@@ -4988,7 +5016,7 @@ index 57e58ba..0a79797 100644
  
  	{
  		CRegisterStateFile registerFile(*archive.BeginReadFile(STATE_PRIVREGS));
-@@ -347,6 +350,114 @@ void CGSHandler::TriggerFrameDump(const FrameDumpCallback& frameDumpCallback)
+@@ -347,6 +353,119 @@ void CGSHandler::TriggerFrameDump(const FrameDumpCallback& frameDumpCallback)
  #endif
  }
  
@@ -5052,20 +5080,25 @@ index 57e58ba..0a79797 100644
 +			switch(header[0])
 +			{
 +			case 1:
-+				SendGSCall([this, data, count = header[1] / static_cast<uint32>(sizeof(RegisterWrite))]() {
-+					for(uint32 i = 0; i < count; i++)
-+					{
-+						RegisterWrite write;
-+						memcpy(&write, data + (i * sizeof(RegisterWrite)), sizeof(write));
-+						WriteRegisterImpl(write.first, write.second);
-+					}
++				m_mailBox.SendCall([this, data, count = header[1] / static_cast<uint32>(sizeof(RegisterWrite))]() {
++					static std::list<std::vector<RegisterWrite>> buffers;
++					buffers.emplace_back(count);
++					if(buffers.size() > 4000) buffers.pop_front();
++					auto& buffer = buffers.back();
++					for(uint32 i = 0; i < count; i++) memcpy(&buffer[i], data + (i * sizeof(RegisterWrite)), sizeof(RegisterWrite));
++					FRAME_CHUNK chunk;
++					chunk.writeStart = buffer.data();
++					chunk.writeEnd = buffer.data() + count;
++					ProcessChunk(chunk);
 +				}, true);
 +				break;
 +			case 2:
-+				SendGSCall([this, data, size = header[1]]() {
-+					std::vector<uint8> image(data, data + size);
-+					image.resize(size + 0x10);
-+					FeedImageDataImpl(image.data(), size);
++				m_mailBox.SendCall([this, data, size = header[1]]() {
++					FRAME_CHUNK chunk;
++					chunk.image = new uint8[size + 0x10]();
++					chunk.imageSize = size;
++					memcpy(chunk.image, data, size);
++					ProcessChunk(chunk);
 +				}, true);
 +				break;
 +			case 3:
@@ -5079,8 +5112,8 @@ index 57e58ba..0a79797 100644
 +				m_nDISPFB2.value.q = priv.dispfb2;
 +				m_nDISPLAY2.value.q = priv.display2;
 +				m_crtMode = static_cast<CRT_MODE>(priv.crtMode);
-+				SendGSCall([this]() { MarkNewFrame(); }, true);
-+				Flip(FLIP_FLAG_WAIT | FLIP_FLAG_FORCE);
++				m_mailBox.SendCall([this]() { EndChunkFrame(); MarkNewFrame(); }, true);
++				Flip(m_skipRepeats ? FLIP_FLAG_WAIT : (FLIP_FLAG_WAIT | FLIP_FLAG_FORCE));
 +			}
 +			break;
 +			case 4:
@@ -5103,7 +5136,62 @@ index 57e58ba..0a79797 100644
  void CGSHandler::UpdateFrameDumpState()
  {
  #ifdef DEBUGGER_INCLUDED
-@@ -587,6 +698,7 @@ void CGSHandler::MarkNewFrame()
+@@ -550,30 +669,48 @@ void CGSHandler::Release()
+ void CGSHandler::Finish(bool forceWait)
+ {
+ 	FlushWriteBuffer();
+-	SendGSCall(std::bind(&CGSHandler::MarkNewFrame, this));
++	m_mailBox.SendCall([this]() {
++		EndChunkFrame();
++		MarkNewFrame();
++	});
+ 	bool wait = (++m_framesInFlight == MAX_INFLIGHT_FRAMES);
+ 	wait |= forceWait;
+-	SendGSCall(
++	m_mailBox.SendCall(
+ 	    [this]() {
+ 		    assert(m_framesInFlight != 0);
+ 		    m_framesInFlight--;
+ 	    },
+-	    wait, wait);
++	    wait);
++}
++
++static bool IsSameDisplay(const CGSHandler::DISPLAY_INFO& a, const CGSHandler::DISPLAY_INFO& b)
++{
++	auto key = [](const CGSHandler::DISPLAY_INFO::LAYER& layer) {
++		return std::make_tuple(layer.enabled, layer.offsetX, layer.offsetY, layer.width, layer.height, layer.bufPtr, layer.bufWidth, layer.psm,
++		                       layer.useConstantAlpha, layer.constantAlpha);
++	};
++	for(unsigned int i = 0; i < CGSHandler::DISPLAY_INFO::MAX_LAYERS; i++)
++	{
++		if(key(a.layers[i]) != key(b.layers[i])) return false;
++	}
++	return (a.width == b.width) && (a.height == b.height);
+ }
+ 
+ void CGSHandler::Flip(uint32 flags)
+ {
+ 	bool waitForCompletion = (flags & FLIP_FLAG_WAIT) != 0;
+ 	bool force = (flags & FLIP_FLAG_FORCE) != 0;
+-	SendGSCall(
++	m_mailBox.SendCall(
+ 	    [this, displayInfo = GetCurrentDisplayInfo(), force]() {
+-		    if(force || m_regsDirty)
++		    bool displayChanged = !m_lastDisplayInfo.has_value() || !IsSameDisplay(m_lastDisplayInfo.value(), displayInfo);
++		    if(force || m_regsDirty || (m_skipRepeats && displayChanged))
+ 		    {
++			    m_lastDisplayInfo = displayInfo;
+ 			    FlipImpl(displayInfo);
+ 		    }
+ 		    m_regsDirty = false;
+ 	    },
+-	    waitForCompletion, waitForCompletion);
++	    waitForCompletion);
+ }
+ 
+ void CGSHandler::FlipImpl(const DISPLAY_INFO&)
+@@ -587,6 +724,7 @@ void CGSHandler::MarkNewFrame()
  	OnNewFrame(m_drawCallCount);
  	m_drawCallCount = 0;
  	UpdateFrameDumpState();
@@ -5111,15 +5199,155 @@ index 57e58ba..0a79797 100644
  #if LOGGING_ENABLED
  	CLog::GetInstance().Print(LOG_NAME, "Frame Done.\r\n---------------------------------------------------------------------------------\r\n");
  #endif
-@@ -641,6 +753,7 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
+@@ -633,7 +771,7 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
+ 	memcpy(imageData, data, length);
+ 	memset(imageData + length, 0, 0x10);
+ 
+-	SendGSCall(
++	m_mailBox.SendCall(
+ 	    [this, imageData, length]() {
+ #ifdef DEBUGGER_INCLUDED
+ 		    if(m_frameDump)
+@@ -641,11 +779,136 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
  			    m_frameDump->AddImagePacket(imageData, length);
  		    }
  #endif
+-		    FeedImageDataImpl(imageData, length);
+-		    delete[] imageData;
 +		    if(m_captureState == 1) CaptureAdd(2, imageData, length);
- 		    FeedImageDataImpl(imageData, length);
- 		    delete[] imageData;
++		    FRAME_CHUNK chunk;
++		    chunk.image = imageData;
++		    chunk.imageSize = length;
++		    ProcessChunk(chunk);
  	    });
-@@ -672,6 +785,12 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
+ }
+ 
++static uint64 HashStep(uint64 hash, uint64 value)
++{
++	hash = (hash ^ value) * 0x9E3779B97F4A7C15ULL;
++	return hash ^ (hash >> 29);
++}
++
++void CGSHandler::ProcessChunk(const FRAME_CHUNK& chunk)
++{
++	if(!m_skipRepeats)
++	{
++		if(!m_chunkHashes.empty() || !m_prevChunkHashes.empty()) ForgetChunks();
++		ExecuteChunk(chunk);
++		return;
++	}
++	uint64 hash = 0x51ED270B;
++	if(chunk.image)
++	{
++		hash = HashStep(hash, chunk.imageSize);
++		//4 lanes, this can be a lot of data
++		uint64 lanes[4] = {1, 2, 3, 4};
++		uint32 pos = 0;
++		for(; (pos + 32) <= chunk.imageSize; pos += 32)
++		{
++			uint64 values[4];
++			memcpy(values, chunk.image + pos, 32);
++			for(uint32 i = 0; i < 4; i++) lanes[i] = HashStep(lanes[i], values[i]);
++		}
++		for(; pos < chunk.imageSize; pos++) lanes[0] = HashStep(lanes[0], chunk.image[pos]);
++		for(uint64 lane : lanes) hash = HashStep(hash, lane);
++	}
++	else
++	{
++		for(auto write = chunk.writeStart; write != chunk.writeEnd; write++)
++		{
++			hash = HashStep(hash ^ (static_cast<uint64>(write->first) << 56), write->second);
++		}
++	}
++	size_t index = m_chunkHashes.size();
++	if(index == 0) m_chunksMatch = !m_prevChunkHashes.empty();
++	m_chunkHashes.push_back(hash);
++	if(m_chunksMatch && (index < m_prevChunkHashes.size()) && (m_prevChunkHashes[index] == hash))
++	{
++		m_heldChunks.push_back(chunk);
++		return;
++	}
++	m_chunksMatch = false;
++	ReleaseHeldChunks(true);
++	ExecuteChunk(chunk);
++}
++
++void CGSHandler::ExecuteChunk(const FRAME_CHUNK& chunk)
++{
++	if(chunk.image)
++	{
++		FeedImageDataImpl(chunk.image, chunk.imageSize);
++		delete[] chunk.image;
++	}
++	else
++	{
++		SubmitWriteBufferImpl(chunk.writeStart, chunk.writeEnd);
++	}
++}
++
++void CGSHandler::ReleaseHeldChunks(bool execute)
++{
++	if(m_heldChunks.empty()) return;
++	auto chunks = std::move(m_heldChunks);
++	m_heldChunks.clear();
++	for(const auto& chunk : chunks)
++	{
++		if(execute)
++		{
++			ExecuteChunk(chunk);
++		}
++		else
++		{
++			delete[] chunk.image;
++		}
++	}
++}
++
++void CGSHandler::EndChunkFrame()
++{
++	if(!m_skipRepeats) return;
++	bool same = m_chunksMatch && !m_chunkHashes.empty() && (m_chunkHashes.size() == m_prevChunkHashes.size());
++	if(!same)
++	{
++		ReleaseHeldChunks(true);
++		m_repeatCount = 0;
++		m_repeatHeldBack = false;
++	}
++	else if((m_repeatCount == 0) && !m_repeatHeldBack)
++	{
++		//Could be a game running at half speed. The next frame will likely be different and do what's needed.
++		ReleaseHeldChunks(false);
++		m_repeatHeldBack = true;
++	}
++	else if(m_repeatCount < 3)
++	{
++		//Results of a frame can be used by the next one: do it again a few times to make sure everything has settled
++		ReleaseHeldChunks(true);
++		m_repeatCount++;
++	}
++	else
++	{
++		ReleaseHeldChunks(false);
++	}
++	std::swap(m_prevChunkHashes, m_chunkHashes);
++	m_chunkHashes.clear();
++	m_chunksMatch = false;
++}
++
++void CGSHandler::ForgetChunks()
++{
++	//Something else is about to use or change what we have
++	ReleaseHeldChunks(true);
++	m_prevChunkHashes.clear();
++	m_chunksMatch = false;
++	m_repeatCount = 0;
++	m_repeatHeldBack = false;
++}
++
+ void CGSHandler::ReadImageData(void* data, uint32 length)
+ {
+ 	assert(m_writeBufferProcessIndex == m_writeBufferSize);
+@@ -672,6 +935,12 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
  		    });
  	}
  #endif
@@ -5132,7 +5360,22 @@ index 57e58ba..0a79797 100644
  	for(uint32 writeIndex = m_writeBufferProcessIndex; writeIndex < m_writeBufferSize; writeIndex++)
  	{
  		const auto& write = m_currentWriteBuffer[writeIndex];
-@@ -2175,7 +2294,16 @@ void CGSHandler::ThreadProc()
+@@ -724,9 +993,12 @@ void CGSHandler::SubmitWriteBuffer()
+ 	auto bufferStart = m_currentWriteBuffer + m_writeBufferSubmitIndex;
+ 	auto bufferEnd = m_currentWriteBuffer + m_writeBufferSize;
+ 
+-	SendGSCall(
++	m_mailBox.SendCall(
+ 	    [this, bufferStart, bufferEnd]() {
+-		    SubmitWriteBufferImpl(bufferStart, bufferEnd);
++		    FRAME_CHUNK chunk;
++		    chunk.writeStart = bufferStart;
++		    chunk.writeEnd = bufferEnd;
++		    ProcessChunk(chunk);
+ 	    });
+ 
+ 	m_writeBufferSubmitIndex = m_writeBufferSize;
+@@ -2175,7 +2447,16 @@ void CGSHandler::ThreadProc()
  {
  	while(!m_threadDone)
  	{
@@ -5149,11 +5392,39 @@ index 57e58ba..0a79797 100644
  		while(m_mailBox.IsPending())
  		{
  			m_mailBox.ReceiveCall();
+@@ -2190,12 +2471,17 @@ void CGSHandler::SendGSCall(const CMailBox::FunctionType& function, bool waitFor
+ 		waitForCompletion = false;
+ 	}
+ 	waitForCompletion |= forceWaitForCompletion;
+-	m_mailBox.SendCall(function, waitForCompletion);
++	m_mailBox.SendCall([this, function]() {
++		ForgetChunks();
++		function(); }, waitForCompletion);
+ }
+ 
+ void CGSHandler::SendGSCall(CMailBox::FunctionType&& function)
+ {
+-	m_mailBox.SendCall(std::move(function));
++	m_mailBox.SendCall([this, function = std::move(function)]() {
++		ForgetChunks();
++		function();
++	});
+ }
+ 
+ void CGSHandler::ProcessSingleFrame()
 diff --git a/Source/gs/GSHandler.h b/Source/gs/GSHandler.h
-index 66bfe59..7690cbc 100644
+index 66bfe59..607346c 100644
 --- a/Source/gs/GSHandler.h
 +++ b/Source/gs/GSHandler.h
-@@ -837,6 +837,13 @@ public:
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <optional>
++
+ #include <thread>
+ #include <vector>
+ #include <functional>
+@@ -837,6 +839,13 @@ public:
  
  	void InitFromFrameDump(CFrameDump*);
  
@@ -5167,7 +5438,41 @@ index 66bfe59..7690cbc 100644
  	bool GetDrawEnabled() const;
  	void SetDrawEnabled(bool);
  
-@@ -1129,6 +1136,14 @@ protected:
+@@ -1112,6 +1121,33 @@ protected:
+ 
+ 	uint32 m_drawCallCount = 0;
+ 
++	//Many games send the exact same commands several frames in a row (nothing moving, or running at 30 frames per second).
++	//Commands are held for as long as they match the previous frame. If the whole frame matches, it's not drawn again.
++	struct FRAME_CHUNK
++	{
++		const RegisterWrite* writeStart = nullptr;
++		const RegisterWrite* writeEnd = nullptr;
++		uint8* image = nullptr;
++		uint32 imageSize = 0;
++	};
++	void ProcessChunk(const FRAME_CHUNK&);
++	void ExecuteChunk(const FRAME_CHUNK&);
++	void ReleaseHeldChunks(bool execute);
++	void EndChunkFrame();
++	void ForgetChunks();
++
++	std::vector<uint64> m_prevChunkHashes;
++	std::vector<uint64> m_chunkHashes;
++	std::vector<FRAME_CHUNK> m_heldChunks;
++	bool m_chunksMatch = false;
++	bool m_repeatHeldBack = false;
++	uint32 m_repeatCount = 0;
++	std::optional<DISPLAY_INFO> m_lastDisplayInfo;
++
++public:
++	std::atomic<bool> m_skipRepeats = false;
++
++protected:
+ 	static constexpr int MAX_INFLIGHT_FRAMES = 2;
+ 	RegisterWrite* m_writeBuffers[MAX_INFLIGHT_FRAMES] = {};
+ 
+@@ -1129,6 +1165,14 @@ protected:
  #endif
  	std::atomic<int> m_framesInFlight;
  	bool m_threadDone = false;
@@ -5357,7 +5662,7 @@ index 68eb2cc..997eb19 100644
 +	bool m_ownContext = false;
  };
 diff --git a/Source/ui_js/Main.cpp b/Source/ui_js/Main.cpp
-index 999e24c..7707e72 100644
+index 999e24c..19599f1 100644
 --- a/Source/ui_js/Main.cpp
 +++ b/Source/ui_js/Main.cpp
 @@ -1,8 +1,14 @@
@@ -5383,7 +5688,7 @@ index 999e24c..7707e72 100644
  
  int main(int argc, const char** argv)
  {
-@@ -38,19 +45,39 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
+@@ -38,19 +45,44 @@ EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent,
  	return true;
  }
  
@@ -5418,6 +5723,11 @@ index 999e24c..7707e72 100644
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE int gsReady() { return g_gsReady ? 1 : 0; }
 +
++extern "C" EMSCRIPTEN_KEEPALIVE void setPowerSave(int enabled)
++{
++	if(auto gs = g_virtualMachine->GetGSHandler()) gs->m_skipRepeats = (enabled != 0);
++}
++
 +extern "C" EMSCRIPTEN_KEEPALIVE uint8* soundRing() { return reinterpret_cast<uint8*>(&g_soundRing); }
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE void initVm2(int useSoundRing)
@@ -5425,7 +5735,7 @@ index 999e24c..7707e72 100644
  
  	{
  		//Size here needs to match the size of the canvas in HTML file.
-@@ -103,6 +130,14 @@ extern "C" void initVm()
+@@ -103,6 +135,14 @@ extern "C" void initVm()
  		                                       CInputProviderEmscripten::MakeBindingTarget("KeyK"));
  	}
  
@@ -5440,7 +5750,7 @@ index 999e24c..7707e72 100644
  	{
  		g_soundHandler = new CSH_OpenAL();
  		g_virtualMachine->CreateSoundHandler(CSH_OpenALProxy::GetFactoryFunction(g_soundHandler));
-@@ -139,10 +174,69 @@ void clearStats()
+@@ -139,10 +179,69 @@ void clearStats()
  	CStatsManager::GetInstance().ClearStats();
  }
  

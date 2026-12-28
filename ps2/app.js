@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作11', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作12', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -35,6 +35,10 @@ function unlock(){
 ['click','touchend','pointerup','keydown'].forEach(function(e){ window.addEventListener(e, function(){ if (dead()) unlock(); }, true); });
 
 // ---------- 起動 ----------
+// 省エネ: 直前と同じ絵は描き直さない
+function eco(){ return $('eco').checked; }
+try { $('eco').checked = localStorage.getItem('ps2eco') !== '0'; } catch(e) {}
+$('eco').onchange = function(){ try { localStorage.setItem('ps2eco', eco() ? '1' : '0'); } catch(e) {} };
 // iPadの選択画面は知らない種類のファイルを選べなくすることがあるので、選び方を3通り用意し、種類は中身で見分ける
 var pickT = 0;
 function picking(on){ clearTimeout(pickT); if (on) pickT = setTimeout(function(){ $('file').textContent = 'ファイルを待っています…\n大きいファイルは、選んでからここに出るまで数分かかることがあります。'; }, 1500); }
@@ -116,7 +120,7 @@ async function start(f, isTest){
       getFileSize:function(){ return this.f.size; }, isDone:function(){ return this.d; }, setFile:function(x){ this.f = x; } };
     var own = await workerGL(); add('描画: ' + (own ? '専用スレッド' : '従来')); M.ccall('initVm', '', ['number'], [own ? 1 : 0]);
     for (var w = 0; !M._gsReady(); w++) { if (w > 600) throw new Error('描画の準備が終わりませんでした'); await new Promise(function(r){ setTimeout(r, 50); }); }
-    var ring = await soundRing(); add('音: ' + (ring ? '専用スレッド' : '従来')); M._initVm2(ring ? 1 : 0);
+    var ring = await soundRing(); add('音: ' + (ring ? '専用スレッド' : '従来')); M._initVm2(ring ? 1 : 0); M._setPowerSave(eco() ? 1 : 0); add('省エネ: ' + (eco() ? 'オン' : 'オフ'));
     step(isTest ? 'テスト用プログラムの起動' : 'ゲームの起動');
     if (isTest) { M.FS.writeFile('/test.elf', new Uint8Array(await f.arrayBuffer())); M.bootElf('/test.elf'); }
     else { await cardLoad(); M.discImageDevice.setFile(f); M.bootDiscImage('game.' + kindOf); }
@@ -205,7 +209,7 @@ $('sv').onclick = function(){ if (testing || !t0 || busy) return; drawSlots(); $
 // ---------- カクつきの内訳 ----------
 // 重いコマで、ゲームのどの番地にいたか(4ミリ秒ごとに見ておく)
 var wt = new Float64Array(8192), wa = new Uint32Array(8192), wn = 0;
-setInterval(function(){ if (!M || !M._perfData || !t0 || document.hidden) return; var i = wn++ & 8191; wt[i] = performance.now(); wa[i] = new Uint32Array(M.wasmMemory.buffer, M._perfData() + (12 + 32 * 13 + 2) * 8, 1)[0]; }, 4);
+if (/[?&]diag/.test(location.search)) setInterval(function(){ if (!M || !M._perfData || !t0 || document.hidden) return; var i = wn++ & 8191; wt[i] = performance.now(); wa[i] = new Uint32Array(M.wasmMemory.buffer, M._perfData() + (12 + 32 * 13 + 2) * 8, 1)[0]; }, 4);
 function where(end, len){ var c = {}; end -= performance.timeOrigin; for (var i = 0; i < Math.min(wn, 8192); i++) if (wt[i] > end - len && wt[i] <= end) c[wa[i]] = (c[wa[i]] || 0) + 1; return Object.keys(c).sort(function(a, b){ return c[b] - c[a]; }).slice(0, 3).map(function(a){ return (+a).toString(16) + 'x' + c[a]; }).join(' '); }
 function perf(){
   if (!M || !M._perfData) return []; var h = new Float64Array(M.wasmMemory.buffer), p = M._perfData() >> 3, N = ['ゲーム計算', '周辺計算', '音', '描画待ち', '余り', 'ディスク待ち', '変換'], sec = Math.max(1, (Date.now() - t0) / 1000), out = [];
@@ -277,7 +281,8 @@ pad.addEventListener('pointermove', function(e){ var t = touches.get(e.pointerId
 document.addEventListener('gesturestart', function(e){ e.preventDefault(); });
 // 外付けコントローラー
 var GP = ['×','○','□','△','L1','R1','L2','R2','SELECT','START',null,null,'up','down','left','right'], gh = {};
-setInterval(function(){ if (!M || !navigator.getGamepads) return; var g = [].filter.call(navigator.getGamepads(), Boolean)[0], now = {}; if (g) { GP.forEach(function(k, i){ if (k && g.buttons[i] && g.buttons[i].pressed) now[k] = 1; }); if (g.axes[0] < -.5) now.left = 1; if (g.axes[0] > .5) now.right = 1; if (g.axes[1] < -.5) now.up = 1; if (g.axes[1] > .5) now.down = 1; } for (var a in gh) if (!now[a]) M.keyUp(B[a]); for (var b in now) if (!gh[b]) M.keyDown(B[b]); gh = now; }, 16);
+// つないでいない間は、たまに見るだけにする
+var gn = 0; setInterval(function(){ if (!M || !navigator.getGamepads || document.hidden) return; if (gn > 0) { gn--; return; } var g = [].filter.call(navigator.getGamepads(), Boolean)[0], now = {}; if (!g) gn = 60; if (g) { GP.forEach(function(k, i){ if (k && g.buttons[i] && g.buttons[i].pressed) now[k] = 1; }); if (g.axes[0] < -.5) now.left = 1; if (g.axes[0] > .5) now.right = 1; if (g.axes[1] < -.5) now.up = 1; if (g.axes[1] > .5) now.down = 1; } for (var a in gh) if (!now[a]) M.keyUp(B[a]); for (var b in now) if (!gh[b]) M.keyDown(B[b]); gh = now; }, 16);
 var rz; window.addEventListener('resize', function(){ clearTimeout(rz); rz = setTimeout(function(){ touches.clear(); upd(); layout(); }, 120); });
 document.addEventListener('visibilitychange', function(){ if (!M || !t0) return; if (document.hidden) M.pauseVm(); else M.resumeVm(); });
 })();
