@@ -417,10 +417,10 @@ index 0d050fa..0622157 100644
  		}
  #else
 diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
-index 2fb630f..eaf3a60 100644
+index 2fb630f..1c70f9a 100644
 --- a/Source/GenericMipsExecutor.h
 +++ b/Source/GenericMipsExecutor.h
-@@ -7,6 +7,12 @@
+@@ -7,6 +7,13 @@
  #include "BlockLookupOneWay.h"
  #include "BlockLookupTwoWay.h"
  
@@ -428,16 +428,18 @@ index 2fb630f..eaf3a60 100644
 +#include <deque>
 +#include "Tier2.h"
 +#include "CodeProfile.h"
++#include "PerfStats.h"
 +#endif
 +
  FRAMEWORK_MAYBE_UNUSED
  static bool RangesOverlap(uint32 x1, uint32 x2, uint32 y1, uint32 y2)
  {
-@@ -67,6 +73,21 @@ public:
+@@ -67,6 +74,22 @@ public:
  		{
  			uint32 address = m_context.m_State.nPC & m_addressMask;
  			auto block = m_blockLookup.FindBlockAt(address);
 +#ifdef __EMSCRIPTEN__
++			if(m_optimize) PerfStats::g_data.address = address;
 +			if(m_optimize && (block->GetOptimizedFunction() == 0))
 +			{
 +				int32 quota = m_context.m_State.cycleQuota;
@@ -455,7 +457,7 @@ index 2fb630f..eaf3a60 100644
  			block->Execute();
  		}
  		m_context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;
-@@ -86,8 +107,82 @@ public:
+@@ -86,8 +109,82 @@ public:
  		return m_blockLookup.FindBlockAt(address);
  	}
  
@@ -538,7 +540,7 @@ index 2fb630f..eaf3a60 100644
  		m_blockLookup.Clear();
  		m_blocks.clear();
  		m_blockOutLinks.clear();
-@@ -127,6 +222,192 @@ public:
+@@ -127,6 +224,192 @@ public:
  protected:
  	typedef std::unordered_set<BasicBlockPtr> BlockStore;
  
@@ -731,7 +733,7 @@ index 2fb630f..eaf3a60 100644
  	bool HasBlockAt(uint32 address) const
  	{
  		auto block = m_blockLookup.FindBlockAt(address);
-@@ -137,7 +418,19 @@ protected:
+@@ -137,7 +420,19 @@ protected:
  	{
  		assert(!HasBlockAt(start));
  		auto block = BlockFactory(m_context, start, end);
@@ -751,7 +753,7 @@ index 2fb630f..eaf3a60 100644
  		m_blockLookup.AddBlock(block.get());
  		m_blocks.insert(std::move(block));
  	}
-@@ -245,6 +538,20 @@ protected:
+@@ -245,6 +540,20 @@ protected:
  		assert(endAddress <= m_maxAddress);
  		CreateBlock(startAddress, endAddress);
  		auto block = FindBlockStartingAt(startAddress);
@@ -772,7 +774,7 @@ index 2fb630f..eaf3a60 100644
  		if(block->GetRecycleCount() < RECYCLE_NOLINK_THRESHOLD)
  		{
  			SetupBlockLinks(startAddress, endAddress, branchAddress);
-@@ -277,6 +584,9 @@ protected:
+@@ -277,6 +586,9 @@ protected:
  		uint32 scanStart = static_cast<uint32>(std::max<int64>(0, static_cast<uint64>(start) - MAX_BLOCK_SIZE));
  		uint32 scanEnd = end;
  		assert(scanEnd > scanStart);
@@ -1047,10 +1049,10 @@ index 2347e7c..845f6ab 100644
 +#endif
 +};
 diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
-index 5c8ded9..4ce4a91 100644
+index 5c8ded9..9c3d8a1 100644
 --- a/Source/PS2VM.cpp
 +++ b/Source/PS2VM.cpp
-@@ -1,1015 +1,1050 @@
+@@ -1,1015 +1,1054 @@
 -#include <cstdio>
 -#include <exception>
 -#include <memory>
@@ -2791,6 +2793,10 @@ index 5c8ded9..4ce4a91 100644
 +	while(m_eeExecutionTicks > 0)
 +	{
 +		int executed = m_ee->ExecuteCpu(m_singleStepEe ? 1 : m_eeExecutionTicks);
++#ifdef __EMSCRIPTEN__
++		PerfStats::g_data.busyTicks += executed;
++		PerfStats::g_data.entries += 1;
++#endif
 +		if(m_ee->IsCpuIdle())
 +		{
 +			m_cpuUtilisation.eeIdleTicks += (m_eeExecutionTicks - executed);
@@ -3118,10 +3124,10 @@ index 5c8ded9..4ce4a91 100644
 +}
 diff --git a/Source/PerfStats.h b/Source/PerfStats.h
 new file mode 100644
-index 0000000..59fde40
+index 0000000..a16c363
 --- /dev/null
 +++ b/Source/PerfStats.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,75 @@
 +#pragma once
 +//Lightweight timing counters read by the web page (see ui_js/Main.cpp)
 +#ifdef __EMSCRIPTEN__
@@ -3139,7 +3145,10 @@ index 0000000..59fde40
 +		double optimizeCount;
 +		double aheadCount;
 +		double slowCount;         //index of the next slot
-+		double slow[32][ITEM_COUNT + 4]; //when, length, blocks compiled, disc misses, time per item
++		double slow[32][ITEM_COUNT + 6]; //when, length, blocks compiled, disc misses, time per item
++		double busyTicks;         //main program: cycles really spent and number of times its code was entered
++		double entries;
++		uint32 address;           //where the main program is right now
 +	};
 +	inline DATA g_data = {};
 +	struct SCOPE
@@ -3178,10 +3187,14 @@ index 0000000..59fde40
 +			slot[2] = g_data.compileCount - last.compileCount;
 +			slot[3] = g_data.discMisses - last.discMisses;
 +			for(int i = 0; i < ITEM_COUNT; i++) slot[4 + i] = g_data.time[i] - last.time[i];
++			slot[4 + ITEM_COUNT] = g_data.busyTicks - last.busyTicks;
++			slot[5 + ITEM_COUNT] = g_data.entries - last.entries;
 +			g_data.slowCount += 1;
 +		}
 +		lastTime = now;
 +		for(int i = 0; i < ITEM_COUNT; i++) last.time[i] = g_data.time[i];
++		last.busyTicks = g_data.busyTicks;
++		last.entries = g_data.entries;
 +		last.compileCount = g_data.compileCount;
 +		last.discMisses = g_data.discMisses;
 +	}
@@ -3388,6 +3401,98 @@ index c8c72f9..d3a5183 100644
  	if(blockFpRoundingModeOverride.has_value())
  	{
  		result->SetFpRoundingMode(blockFpRoundingModeOverride.value());
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+index ba72195..dda11e0 100644
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -258,6 +258,7 @@ int CSubSystem::ExecuteCpu(int quota)
+ 		{
+ 		case MIPS_EXCEPTION_SYSCALL:
+ 			m_os->HandleSyscall();
++			if(m_os->ConsumePollLoop()) m_isIdle = true;
+ 			break;
+ 		case MIPS_EXCEPTION_TLB:
+ 			m_os->HandleTLBException();
+diff --git a/Source/ee/PS2OS.cpp b/Source/ee/PS2OS.cpp
+index b6a0efe..4f1e630 100644
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -2828,6 +2828,7 @@ void CPS2OS::sc_PollSema()
+ 	if(sema->count == 0)
+ 	{
+ 		m_ee.m_State.nGPR[SC_RETURN].nD0 = -1;
++		m_isInPollLoop = IsPollSemaIdleLoop();
+ 		return;
+ 	}
+ 
+@@ -2836,6 +2837,38 @@ void CPS2OS::sc_PollSema()
+ 	m_ee.m_State.nGPR[SC_RETURN].nD0 = id;
+ }
+ 
++bool CPS2OS::IsPollSemaIdleLoop() const
++{
++	//Some games have a low priority thread that only does this:
++	//	loop:	jal		PollSema
++	//			move	a0, s0
++	//			beq		v0, s0, loop
++	//			lw		t7, x(gp)
++	//			beqz	t7, loop
++	//			nop
++	//When the semaphore isn't available and the word is 0, nothing will change until something else runs.
++	enum
++	{
++		OP_BEQ = 0x04,
++		OP_LW = 0x23,
++	};
++	uint32 address = m_ee.m_State.nGPR[CMIPS::RA].nV0;
++	if((address & 3) || (address < 8) || (address >= (PS2::EE_RAM_SIZE - 0x10))) return false;
++	uint32 code[4];
++	memcpy(code, m_ram + address, sizeof(code));
++	auto branchTarget = [&](uint32 index) { return address + (index * 4) + 4 + (static_cast<int16>(code[index]) * 4); };
++	auto op = [&](uint32 index) { return code[index] >> 26; };
++	auto rs = [&](uint32 index) { return (code[index] >> 21) & 0x1F; };
++	auto rt = [&](uint32 index) { return (code[index] >> 16) & 0x1F; };
++	if((op(0) != OP_BEQ) || (rs(0) != CMIPS::V0) || (branchTarget(0) != (address - 8))) return false;
++	if((op(1) != OP_LW) || (rs(1) != CMIPS::GP)) return false;
++	if((op(2) != OP_BEQ) || (rs(2) != rt(1)) || (rt(2) != CMIPS::R0) || (branchTarget(2) != (address - 8))) return false;
++	if(code[3] != 0) return false;
++	uint32 flagAddress = (m_ee.m_State.nGPR[CMIPS::GP].nV0 + static_cast<int16>(code[1])) & 0x1FFFFFFF;
++	if((flagAddress & 3) || (flagAddress >= PS2::EE_RAM_SIZE)) return false;
++	return *reinterpret_cast<const uint32*>(m_ram + flagAddress) == 0;
++}
++
+ //47
+ //48
+ void CPS2OS::sc_ReferSemaStatus()
+diff --git a/Source/ee/PS2OS.h b/Source/ee/PS2OS.h
+index 8dab342..70481e1 100644
+--- a/Source/ee/PS2OS.h
++++ b/Source/ee/PS2OS.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <utility>
+ #include <string>
+ #include <memory>
+ #include "filesystem_def.h"
+@@ -46,6 +47,8 @@ public:
+ 
+ 	void HandleInterrupt(int32);
+ 	void HandleSyscall();
++	//True if the last system call showed that the current thread is only waiting for something else to happen
++	bool ConsumePollLoop() { return std::exchange(m_isInPollLoop, false); }
+ 	void HandleReturnFromException();
+ 	void HandleTLBException();
+ 	bool CheckVBlankFlag();
+@@ -449,6 +452,8 @@ private:
+ 	Ee::CLibMc2 m_libMc2;
+ 	CIopBios& m_iopBios;
+ 
++	bool IsPollSemaIdleLoop() const;
++	bool m_isInPollLoop = false;
+ 	std::unique_ptr<CELF32> m_elf;
+ 	Deci2HandlerList m_deci2Handlers;
+ 	ThreadList m_threads;
 diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
 index e990a2e..e02f297 100644
 --- a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp

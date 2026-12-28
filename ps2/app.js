@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作7', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作8', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -175,10 +175,14 @@ async function drawSlots(){
 $('sv').onclick = function(){ if (testing || !t0 || busy) return; drawSlots(); $('save').hidden = false; }; $('svc').onclick = function(){ $('save').hidden = true; };
 
 // ---------- カクつきの内訳 ----------
+// 重いコマで、ゲームのどの番地にいたか(4ミリ秒ごとに見ておく)
+var wt = new Float64Array(8192), wa = new Uint32Array(8192), wn = 0;
+setInterval(function(){ if (!M || !M._perfData || !t0 || document.hidden) return; var i = wn++ & 8191; wt[i] = performance.now(); wa[i] = new Uint32Array(M.wasmMemory.buffer, M._perfData() + (12 + 32 * 13 + 2) * 8, 1)[0]; }, 4);
+function where(end, len){ var c = {}; end -= performance.timeOrigin; for (var i = 0; i < Math.min(wn, 8192); i++) if (wt[i] > end - len && wt[i] <= end) c[wa[i]] = (c[wa[i]] || 0) + 1; return Object.keys(c).sort(function(a, b){ return c[b] - c[a]; }).slice(0, 3).map(function(a){ return (+a).toString(16) + 'x' + c[a]; }).join(' '); }
 function perf(){
   if (!M || !M._perfData) return []; var h = new Float64Array(M.wasmMemory.buffer), p = M._perfData() >> 3, N = ['ゲーム計算', '周辺計算', '音', '描画待ち', '余り', 'ディスク待ち', '変換'], sec = Math.max(1, (Date.now() - t0) / 1000), out = [];
   out.push('1秒あたり(ミリ秒): ' + N.map(function(n, i){ return n + ' ' + (h[p + i] / sec).toFixed(0); }).join(' / ') + ' / 変換した数 ' + h[p + 7] + ' (先回り' + h[p + 10] + ' まとめ' + h[p + 9] + ') / ディスク待ち ' + h[p + 8] + '回');
-  var c = h[p + 11]; out.push('カクついた回数: ' + c); for (var k = Math.max(0, c - 32); k < c; k++) { var q = p + 12 + (k % 32) * 11; out.push('  ' + h[q + 1].toFixed(0) + 'ms: ' + N.map(function(n, i){ return [n, h[q + 4 + i]]; }).filter(function(x){ return x[1] >= 2; }).map(function(x){ return x[0] + x[1].toFixed(0); }).join(' ') + (h[q + 2] ? ' (変換' + h[q + 2] + '個)' : '') + (h[q + 3] ? ' (ディスク' + h[q + 3] + '回)' : '')); }
+  var c = h[p + 11]; out.push('カクついた回数: ' + c); for (var k = Math.max(0, c - 32); k < c; k++) { var q = p + 12 + (k % 32) * 13; out.push('  ' + h[q + 1].toFixed(0) + 'ms: ' + N.map(function(n, i){ return [n, h[q + 4 + i]]; }).filter(function(x){ return x[1] >= 2; }).map(function(x){ return x[0] + x[1].toFixed(0); }).join(' ') + (h[q + 2] ? ' (変換' + h[q + 2] + '個)' : '') + (h[q + 3] ? ' (ディスク' + h[q + 3] + '回)' : '') + ' [実働' + (h[q + 11] / 1e6).toFixed(1) + 'M 出入り' + h[q + 12] + ' ' + where(h[q], h[q + 1]) + ']'); }
   return out;
 }
 
