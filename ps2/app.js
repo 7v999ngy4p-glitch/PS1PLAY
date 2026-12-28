@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '試作10', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
+var $ = function(i){ return document.getElementById(i); }, VER = '試作11', stage = '', shown = 0, lost = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = window.__l = window.__l || [], hist = [], audio = null;
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add; log.splice(0).forEach(add);
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
@@ -210,6 +210,7 @@ function where(end, len){ var c = {}; end -= performance.timeOrigin; for (var i 
 function perf(){
   if (!M || !M._perfData) return []; var h = new Float64Array(M.wasmMemory.buffer), p = M._perfData() >> 3, N = ['ゲーム計算', '周辺計算', '音', '描画待ち', '余り', 'ディスク待ち', '変換'], sec = Math.max(1, (Date.now() - t0) / 1000), out = [];
   out.push('1秒あたり(ミリ秒): ' + N.map(function(n, i){ return n + ' ' + (h[p + i] / sec).toFixed(0); }).join(' / ') + ' / 変換した数 ' + h[p + 7] + ' (先回り' + h[p + 10] + ' まとめ' + h[p + 9] + ') / ディスク待ち ' + h[p + 8] + '回');
+  var g = p + 12 + 32 * 13 + 3, ms = function(i){ return (h[g + i] / sec).toFixed(0); }; out.push('描画スレッド(1秒あたり): ひま ' + ms(0) + ' / 表示待ち ' + ms(1) + ' / 受け渡し ' + ms(2) + ' / 残りが描画 (' + (h[g + 3] / sec).toFixed(1) + '枚)');
   var c = h[p + 11]; out.push('カクついた回数: ' + c); for (var k = Math.max(0, c - 32); k < c; k++) { var q = p + 12 + (k % 32) * 13; out.push('  ' + h[q + 1].toFixed(0) + 'ms: ' + N.map(function(n, i){ return [n, h[q + 4 + i]]; }).filter(function(x){ return x[1] >= 2; }).map(function(x){ return x[0] + x[1].toFixed(0); }).join(' ') + (h[q + 2] ? ' (変換' + h[q + 2] + '個)' : '') + (h[q + 3] ? ' (ディスク' + h[q + 3] + '回)' : '') + ' [実働' + (h[q + 11] / 1e6).toFixed(1) + 'M 出入り' + h[q + 12] + ' ' + where(h[q], h[q + 1]) + ']'); }
   return out;
 }
