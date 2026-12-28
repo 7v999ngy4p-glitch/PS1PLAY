@@ -181,6 +181,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE const uint8* captureData() { return g_virtualMac
 extern "C" EMSCRIPTEN_KEEPALIVE int captureSize() { return static_cast<int>(g_virtualMachine->GetGSHandler()->GetCapture().size()); }
 
 static std::vector<uint8> g_replay;
+static std::atomic<int> g_replayDone{0};
+extern "C" EMSCRIPTEN_KEEPALIVE int replayDone() { return g_replayDone; }
 extern "C" EMSCRIPTEN_KEEPALIVE uint8* replayBuffer(int size)
 {
 	g_replay.resize(size);
@@ -188,7 +190,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE uint8* replayBuffer(int size)
 }
 extern "C" EMSCRIPTEN_KEEPALIVE void replayStart(int loops)
 {
-	std::thread([loops]() { g_virtualMachine->GetGSHandler()->ReplayCapture(g_replay, loops); }).detach();
+	g_replayDone = 0;
+	std::thread([loops]() { g_virtualMachine->GetGSHandler()->ReplayCapture(g_replay, loops); g_replayDone = 1; }).detach();
 }
 
 EMSCRIPTEN_BINDINGS(Play)
