@@ -38,6 +38,7 @@ var DEF = [
     {act:'bkMake', n:'セーブのバックアップ', d:'セーブ、ジャケット、ゲームごとの設定を1つのファイルに書き出します', b:'書き出す'},
     {act:'bkLoad', n:'バックアップから戻す', d:'同じ場所のセーブは上書きされます', b:'選ぶ'},
     {act:'space', n:'使っている容量', d:'計算中…', b:'更新'},
+    {act:'offline', n:'オフラインの準備', d:'確認中…', b:'確認'},
     {act:'test', n:'動作テスト', d:'ゲームなしで、この端末で動くかを確かめます', b:'始める'},
     {act:'help', n:'ファイルを選べないとき', d:'iPhone・iPadで、押しても反応しないとき', b:'開く'},
     {act:'about', n:'このアプリについて', d:'版 ' + PS2.VER + '。エミュレーターはPlay!を使っています。自分で吸い出したディスク専用です。'}
@@ -68,6 +69,7 @@ function applyAll(){ Object.keys(BY).forEach(apply); }
 // ---------- 準備 ----------
 PS2.ready.then(function(){ return S.sweep().catch(function(){}); }, function(e){ $('homeMsg').textContent = e.message; $('btnAdd').disabled = true; blocked = true; });
 var blocked = false;
+PS2.idle = function(){ return !busy && $('sheet').hidden && $('settings').hidden; };
 setInterval(function(){ $('wake').hidden = !(started && !paused && PS2.dead() && !document.hidden); }, 500);
 $('wake').onclick = PS2.unlock;
 
@@ -457,9 +459,12 @@ function drawSettings(){
   });
   if (tabs[tabI].tab !== 'データ') $('setPane').append(btn('この画面の設定を最初に戻す', function(){ tabs[tabI].items.forEach(function(i){ if (i.k) put(i.k, i.def); }); drawSettings(); }));
 }
-var INIT = { space: async function(sm){ try { var q = await navigator.storage.estimate(); sm.textContent = 'このサイト全体で ' + gb(q.usage) + ' / 使える上限 ' + gb(q.quota); } catch(e) { sm.textContent = '確認できません'; } } };
+var INIT = { offline: async function(sm){
+  try { var ks = (await caches.keys()).filter(function(k){ return /^ps2trial-app-/.test(k); }), ok = false; for (var i = 0; i < ks.length; i++) { var c = await caches.open(ks[i]), m = await Promise.all(['index.html','engine.js','Play.js','Play.wasm','audio.js','tier2.js'].map(function(f){ return c.match(f); })); if (m.every(Boolean)) ok = true; }
+    sm.textContent = ok ? 'できています。ネットがなくても遊べます' : 'まだです。ネットにつないで、このページを開き直してください'; } catch(e) { sm.textContent = '確認できません'; }
+}, space: async function(sm){ try { var q = await navigator.storage.estimate(); sm.textContent = 'このサイト全体で ' + gb(q.usage) + ' / 使える上限 ' + gb(q.quota); } catch(e) { sm.textContent = '確認できません'; } } };
 var ACT = {
-  layout:openEditor, help:help, space:function(sm){ INIT.space(sm); }, bkLoad:function(){ $('bkFile').click(); },
+  layout:openEditor, help:help, space:function(sm){ INIT.space(sm); }, offline:function(sm){ INIT.offline(sm); }, bkLoad:function(){ $('bkFile').click(); },
   test: async function(){ PS2.unlock(); try { var r = await fetch('test.elf'); if (!r.ok) throw 0; $('settings').hidden = true; launch({id:'test', name:'動作テスト.elf', size:1}, null, new File([await r.blob()], 'test.elf')); } catch(e) { toast('テスト用プログラムを読み込めませんでした'); } },
   bkMake: async function(sm){
     sm.textContent = '作っています…';

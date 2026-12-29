@@ -1,17 +1,24 @@
 // PS2ポータブルのエミュレーター部分(起動・音・セーブの出し入れ・記録)。画面は app.js
 (function(){
 'use strict';
-var $ = function(i){ return document.getElementById(i); }, VER = '2', stage = '', shown = 0, lost = false, failed = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = [], hist = [], audio = null, gain = null, on = {};
+var $ = function(i){ return document.getElementById(i); }, VER = '3', stage = '', shown = 0, lost = false, failed = false, file = null, M = null, playing = false, testing = false, t0 = 0, log = [], hist = [], audio = null, gain = null, on = {};
 function add(m){ m = String(m).trim(); if (!m) return; var l = log[log.length-1]; if (l && l.t === m) { l.n++; return; } log.push({t:m.slice(0, 300), n:1}); if (log.length > 400) log.splice(120, 1); }
 window.PSLog = add;
 window.addEventListener('error', function(e){ var m = e.message || '読み込みに失敗'; if (stage) fail(m); else add('ERROR ' + m); });
 window.addEventListener('unhandledrejection', function(e){ var m = String(e.reason && e.reason.message || e.reason); if (stage) fail(m); else add('ERROR ' + m); });
 
 // ---------- 使える状態にする ----------
+// 新しい版が届いたら、一覧を開いているときだけ切り替える
+function update(r){
+  var go = function(w){ if (!w || !navigator.serviceWorker.controller || !window.crossOriginIsolated || playing || !(window.PS2 && PS2.idle && PS2.idle())) return; navigator.serviceWorker.addEventListener('controllerchange', function(){ if (!playing) location.reload(); }, {once:true}); w.postMessage('go'); };
+  var see = function(w){ if (w) w.addEventListener('statechange', function(){ if (w.state === 'installed') go(w); }); };
+  if (r.waiting) go(r.waiting); see(r.installing); r.addEventListener('updatefound', function(){ see(r.installing); });
+}
 var ready = (async function(){
   if (!('serviceWorker' in navigator)) throw new Error('このブラウザでは動きません。Safariで開いてください。');
-  await navigator.serviceWorker.register('sw.js');
+  var reg = navigator.serviceWorker.register('sw.js'); reg.then(update, function(){});   // 更新の確認は待たない(ネットがなくても始められる)
   if (window.crossOriginIsolated) { try { sessionStorage.removeItem('ps2r'); } catch(e) {} return; }
+  try { await reg; } catch(e) { throw new Error('準備のファイルを読み込めませんでした。初めて開くときだけ、ネットにつないでください。'); }
   // 初回は設定がまだ効いていないので、準備ができたら1回だけ読み直す
   await navigator.serviceWorker.ready;
   if (!navigator.serviceWorker.controller) await Promise.race([new Promise(function(r){ navigator.serviceWorker.addEventListener('controllerchange', r); }), new Promise(function(r){ setTimeout(r, 4000); })]);
