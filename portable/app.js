@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-var VER = '3', $ = function(id){ return document.getElementById(id); }, CDN = 'https://cdn.emulatorjs.org/stable/data/';
+var VER = '4', $ = function(id){ return document.getElementById(id); }, CDN = 'https://cdn.emulatorjs.org/stable/data/';
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function btn(text, fn, cls){ var b = el('button', cls, text); b.onclick = fn; return b; }
 function toast(t){ var e = $('toast'); e.textContent = t; e.className = 'on'; clearTimeout(toast.t); toast.t = setTimeout(function(){ e.className = ''; }, 2400); }
@@ -48,6 +48,23 @@ async function stList(g){
     t.objectStore('slots').openCursor(rng(g)).onsuccess = function(e){ var c = e.target.result; if (c) { out.push({slot:c.value.slot, time:c.value.time, img:c.value.img, disc:c.value.disc}); c.continue(); } };
   });
   return out.sort(function(a, b){ return b.time - a.time; });
+}
+
+// ---------- 自分のBIOS ----------
+// 普段はOpenBIOS。ゲームごとに m.bios = 'own' / 'open' で切り替える。このアプリで選んだものは biosOwn に置き、PS1プレイヤー側(bios)には影響させない
+async function ownBios(){
+  try {
+    var r = await tx('old', 'files', 'readonly', function(t){ return t.objectStore('files').get('biosOwn'); }); if (r) return {data:r.data, name:r.name, mine:true};
+    r = await tx('old', 'files', 'readonly', function(t){ return t.objectStore('files').get('bios'); }); return r ? {data:r, name:r.name || '', mine:false} : null;
+  } catch(e) { return null; }
+}
+// PS1プレイヤーで前から設定していた人は、今までどおりそのBIOSが既定になる
+function useOwn(m, own){ return !!own && (m.bios ? m.bios === 'own' : !own.mine); }
+async function readBios(f){
+  var b = await f.slice(0, 524288).arrayBuffer(), t = new TextDecoder('latin1').decode(b);
+  if (f.size === 4194304) { if (t.indexOf('PS compatible mode') < 0) throw new Error('PS2のBIOSの中に、PS1用の部分が見つかりませんでした'); return b; }   // PS2のBIOSは先頭の512KBがPS1用
+  if (f.size !== 524288 || t.substr(16, 6) === 'RESET\0') throw new Error('このファイルは使えません。PS1の512KB、またはPS2の4MB(.BIN / .ROM0)のBIOSを選んでください');
+  return b;
 }
 
 // ---------- 設定 ----------
@@ -141,7 +158,7 @@ window.addEventListener('error', function(e){ addLog('ERROR ' + (e.message || ''
 window.addEventListener('unhandledrejection', function(e){ addLog('ERROR ' + (e.reason && e.reason.message || e.reason)); });
 function showLog(){
   var key = log.filter(function(l){ return /bios|exe |cd-?rom|track|label|ERROR|abort|fail/i.test(l.t) && !/invalid core option|emulator\.min/.test(l.t); }), f = function(l){ return l.t + (l.n > 1 ? ' (x' + l.n + ')' : ''); };
-  $('logText').textContent = ['PS1ポータブル 版' + VER + ' の記録', 'ゲーム: ' + (cur ? cur.name + ' / ' + mb(cur.size) : '-'), 'コマ: ' + (EM() ? EM().gameManager.getFrameNum() : '-'), '音: ' + (audio ? audio.state + (audioDead() ? '(止まっている)' : '') : 'なし'), '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight, ''].concat(key.slice(0, 40).map(f), ['', '--- 最後 ---'], log.slice(-20).map(f)).join('\n');
+  $('logText').textContent = ['PS1ポータブル 版' + VER + ' の記録', 'ゲーム: ' + (cur ? cur.name + ' / ' + mb(cur.size) : '-'), 'BIOS: ' + usedBios, 'コマ: ' + (EM() ? EM().gameManager.getFrameNum() : '-'), '音: ' + (audio ? audio.state + (audioDead() ? '(止まっている)' : '') : 'なし'), '端末: ' + navigator.userAgent, '画面: ' + innerWidth + 'x' + innerHeight, ''].concat(key.slice(0, 40).map(f), ['', '--- 最後 ---'], log.slice(-20).map(f)).join('\n');
   $('logbox').hidden = false;
 }
 $('logClose').onclick = function(){ $('logbox').hidden = true; };
@@ -350,10 +367,16 @@ async function tapGame(g){
   if (!s.length) return launch(g, m, null);
   sheet([el('h2', '', titleOf(g, m)), btn('続きから(' + when(s[0].time) + ')', function(){ launch(g, m, s[0].slot); }, 'pri'), btn('最初から起動', function(){ launch(g, m, null); }), btn('閉じる', closeSheet)]);
 }
+function sheetBios(g, m, own){
+  var now = useOwn(m, own) ? 'own' : 'open', pick = function(v, n, d){ var b = btn(n + (now === v ? '(今はこちら)' : ''), async function(){ try { await metaPatch(g.id, {bios:v}); } catch(e) { toast(errText(e)); } sheetGame(g); }, now === v ? 'pri' : ''); return [b, el('p', '', d)]; };
+  sheet([el('h2', '', 'このゲームで使うBIOS')].concat(pick('open', 'OpenBIOS', '起動が速い。ふだんはこちらで大丈夫です'), pick('own', '自分のBIOS', '動かない、途中で止まるゲームはこちらを試してください。起動が数秒遅くなります'),
+    [el('p', '', '切り替えは「最初から起動」で反映されます。「続きから」は、セーブしたときのBIOSのまま動きます。'), btn('戻る', function(){ sheetGame(g); })]));
+}
 async function sheetGame(g){
-  var m = await metaGet(g.id), size = m.discs ? m.discs.reduce(function(n, id){ return n + +id.split('|').pop(); }, 0) : g.size, again = function(){ sheetGame(g); drawHome(); };
+  var own = await ownBios(), m = await metaGet(g.id), size = m.discs ? m.discs.reduce(function(n, id){ return n + +id.split('|').pop(); }, 0) : g.size, again = function(){ sheetGame(g); drawHome(); };
   var ns = [el('h2', '', titleOf(g, m)), el('p', '', (m.discs ? m.discs.length + '枚組' : g.name) + ' / ' + mb(size)),
     btn('このゲームの設定', function(){ closeSheet(); cur = g; curMeta = m; openSettings(); }),
+    own ? btn('BIOS: ' + (useOwn(m, own) ? '自分のBIOS' : 'OpenBIOS') + '(切り替える)', function(){ sheetBios(g, m, own); }) : '',
     btn('ジャケット画像を選ぶ', function(){ $('coverFile').onchange = async function(e){ var f = e.target.files[0]; e.target.value = ''; if (!f) return; try { await metaPatch(g.id, {cover:await thumb(f, true)}); again(); } catch(x) { toast(errText(x)); } }; $('coverFile').click(); })];
   if (m.cover) ns.push(btn('画像を外す(ゲームの場面に戻す)', async function(){ await metaPatch(g.id, {cover:undefined}); again(); }));
   ns.push(btn('名前を変える', function(){
@@ -380,7 +403,7 @@ async function diagnose(g, m){
 }
 
 // ---------- 起動 ----------
-var started = false, paused = false, fast = false, startedAt = 0, rotated = false, leaving = false, testRun = false, CDNfail = 'エミュレーターを読み込めませんでした。\nネット接続を確認して、もう一度開いてください。';
+var usedBios = '-', started = false, paused = false, fast = false, startedAt = 0, rotated = false, leaving = false, testRun = false, CDNfail = 'エミュレーターを読み込めませんでした。\nネット接続を確認して、もう一度開いてください。';
 function fail(t){ $('loading').hidden = false; $('loadText').textContent = t; document.querySelector('.disc').hidden = true; if (!fail.b) { fail.b = btn('一覧に戻る', function(){ leaving = true; location.reload(); }); $('loading').append(fail.b); } }
 async function launch(g, m, slot, blob, boot){
   if (busy) return; busy = true; unlockAudio(); closeSheet();
@@ -392,9 +415,8 @@ async function launch(g, m, slot, blob, boot){
     var f = blob || await GameStore.get(g.id);
     if (!f) throw new Error('ゲームのデータが見つかりません。もう一度追加してください。');
     await f.slice(0, 16).arrayBuffer();
-    var rec = slot ? await stGet(m.gid, slot) : null, own = null, bios;
-    try { own = await tx('old', 'files', 'readonly', function(t){ return t.objectStore('files').get('bios'); }); } catch(e) {}
-    if (own) bios = own; else { var r = await fetch('../openbios.bin'); if (!r.ok) throw new Error('BIOSを読み込めませんでした。'); bios = await r.blob(); }
+    var rec = slot ? await stGet(m.gid, slot) : null, own = blob ? null : await ownBios(), bios;
+    usedBios = useOwn(m, own) ? '自分のBIOS' : 'OpenBIOS'; if (useOwn(m, own)) bios = new Blob([own.data]); else { var r = await fetch('../openbios.bin'); if (!r.ok) throw new Error('BIOSを読み込めませんでした。'); bios = await r.blob(); }
     var bb = new Uint8Array(await bios.arrayBuffer());
     if (!blob) { g.last = Date.now(); tx('games', 'info', 'readwrite', function(t){ t.objectStore('info').put(g); }).catch(function(){}); }
 
@@ -697,9 +719,9 @@ function drawSettings(){
 var INIT = {
   space: async function(sm){ try { var q = await navigator.storage.estimate(); sm.textContent = 'このサイト全体で ' + mb(q.usage) + ' / 使える上限 ' + mb(q.quota); } catch(e) { sm.textContent = '確認できません'; } },
   bios: async function(sm, row){
-    var b = null; try { b = await tx('old', 'files', 'readonly', function(t){ return t.objectStore('files').get('bios'); }); } catch(e) {}
-    sm.textContent = b ? '自分のBIOSを使っています(PS1プレイヤーと共通)' : '同梱のOpenBIOSを使っています。そのままで大丈夫です';
-    if (b) row.append(btn('外す', async function(){ await tx('old', 'files', 'readwrite', function(t){ t.objectStore('files').delete('bios'); }); drawSettings(); }));
+    var o = await ownBios();
+    sm.textContent = !o ? '同梱のOpenBIOSを使っています。そのままで大丈夫です。PS1(512KB)かPS2(4MB)の自分のBIOSも追加できます' : o.mine ? '自分のBIOSを追加済み。使うゲームは、一覧の「⋯」→「BIOS」で選びます' : 'PS1プレイヤーで設定したBIOSを使っています。ゲームごとに「⋯」→「BIOS」で変えられます';
+    if (o && o.mine) row.append(btn('外す', async function(){ await tx('old', 'files', 'readwrite', function(t){ t.objectStore('files').delete('biosOwn'); }); drawSettings(); }));
   }
 };
 var ACT = {
@@ -721,7 +743,11 @@ var ACT = {
     } catch(e) { sm.textContent = '作れませんでした: ' + errText(e); }
   }
 };
-$('biosFile').onchange = async function(e){ var f = e.target.files[0]; e.target.value = ''; if (!f) return; if (f.size !== 524288) return toast('BIOSは512KBのファイルです。選んだファイルは違うようです'); await tx('old', 'files', 'readwrite', function(t){ t.objectStore('files').put(f, 'bios'); }); drawSettings(); };
+$('biosFile').onchange = async function(e){
+  var f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  try { var b = await readBios(f); await tx('old', 'files', 'readwrite', function(t){ t.objectStore('files').put({data:b, name:f.name}, 'biosOwn'); }); toast('追加しました'); } catch(x) { toast('追加できませんでした: ' + errText(x)); }
+  drawSettings();
+};
 $('bkFile').onchange = async function(e){
   var f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try { var o = JSON.parse(await f.text()); if (o.app !== 'ps1player') throw new Error('このアプリのバックアップではありません'); var c = PS1Shared.countBackup(o);

@@ -1,4 +1,4 @@
-const APP = 'ps1portable-app-v4';
+const APP = 'ps1portable-app-v5';
 const CDN = 'ps1player-cdn-v1';   // エミュレーター本体はPS1プレイヤーと共用
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'shared.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', '../disccheck.js', '../gamestore.js', '../openbios.bin', '../selftest.zip'];
 // 返事が遅い(つながっているのに通信できない)ときは、待たずに保存分を使う。一度遅かったら、しばらくは最初から保存分
