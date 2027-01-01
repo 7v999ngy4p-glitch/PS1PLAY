@@ -17,6 +17,7 @@ var PICS = ['pic', 'cover', 'auto'];
 async function pack(v){ if (!v || typeof v !== 'object' || Array.isArray(v)) return v; var o = Object.assign({}, v); for (var i = 0; i < 3; i++) { var b = o[PICS[i]]; if (b instanceof Blob) o[PICS[i]] = {img:await b.arrayBuffer(), type:b.type}; } return o; }
 function unpack(v){ if (v && typeof v === 'object') PICS.forEach(function(k){ if (v[k] && v[k].img) v[k] = new Blob([v[k].img], {type:v[k].type}); }); return v; }
 function get(k){ return tx('readonly', function(s){ return s.get(k); }).then(unpack); }
+function raw(k){ return tx('readonly', function(s){ return s.get(k); }); }   // 画像を戻さず、保存してあるそのまま
 async function put(k, v){ v = await pack(v); return tx('readwrite', function(s){ return s.put(v, k); }); }
 function del(k){ return tx('readwrite', function(s){ return s.delete(k); }); }
 
@@ -100,21 +101,25 @@ async function saveState(gid, slot, v, rotate){
 // ---------- バックアップ ----------
 // 形式: "PS2BK1\n" + 見出しの長さ(4バイト) + 見出し(JSON) + 中身。中身は見出しから [位置, 長さ] で指す
 var MAGIC = 'PS2BK1\n';
-async function backup(){
-  var ks = (await tx('readonly', function(s){ return s.getAllKeys(); })).filter(function(k){ return /^(st|sm|game|meta):/.test(k) || k === 'card'; }), parts = [], pos = 0, head = [];
+async function encode(items, head){   // items: [[キー, 値], …]
+  var parts = [], pos = 0, out = [];
   function add(b, t){ var n = b.size != null ? b.size : b.byteLength; parts.push(b); var r = {$:t, o:pos, n:n}; if (b.type) r.m = b.type; pos += n; return r; }
   function enc(v){
     if (v instanceof Blob) return add(v, 'blob'); if (v instanceof ArrayBuffer) return add(new Blob([v]), 'ab'); if (ArrayBuffer.isView(v)) return add(new Blob([v]), 'u8');
     if (Array.isArray(v)) return v.map(enc); if (v && typeof v === 'object') { var o = {}; for (var k in v) if (v[k] !== undefined) o[k] = enc(v[k]); return o; } return v;
   }
-  var states = 0;
+  for (var i = 0; i < items.length; i++) out.push([items[i][0], enc(items[i][1])]);
+  var j = new TextEncoder().encode(JSON.stringify(Object.assign({}, head, {items:out}))), n = new DataView(new ArrayBuffer(4)); n.setUint32(0, j.length, true);
+  return new Blob([MAGIC, n.buffer, j].concat(parts), {type:'application/octet-stream'});
+}
+async function backup(){
+  var ks = (await tx('readonly', function(s){ return s.getAllKeys(); })).filter(function(k){ return /^(st|sm|game|meta):/.test(k) || k === 'card'; }), items = [], states = 0;
   for (var i = 0; i < ks.length; i++) {
     var k = ks[i], v = await get(k); if (/^st:/.test(k)) states++;
     if (/^game:/.test(k)) { if (!v.title && !v.cover && !v.settings) continue; k = 'meta:' + v.id; v = {title:v.title, cover:v.cover, settings:v.settings}; }
-    head.push([k, enc(v)]);
+    items.push([k, v]);
   }
-  var j = new TextEncoder().encode(JSON.stringify({app:'ps2portable', created:Date.now(), states:states, items:head})), n = new DataView(new ArrayBuffer(4)); n.setUint32(0, j.length, true);
-  return {blob:new Blob([MAGIC, n.buffer, j].concat(parts), {type:'application/octet-stream'}), states:states, card:cardCount(await get('card'))};
+  return {blob:await encode(items, {app:'ps2portable', created:Date.now(), states:states}), states:states, card:cardCount(await get('card'))};
 }
 function cardCount(c){ return (c || []).filter(function(f){ return f.dir && f.p.indexOf('/') < 0; }).length; }
 async function openBackup(f){
@@ -129,7 +134,7 @@ async function openBackup(f){
     if (Array.isArray(v)) { var r = []; for (var i = 0; i < v.length; i++) r.push(await dec(v[i])); return r; }
     var q = {}; for (var k in v) q[k] = await dec(v[k]); return q;
   }
-  return {created:o.created, states:o.states, restore:async function(){
+  return {created:o.created, states:o.states, items:async function(){ var r = []; for (var i = 0; i < o.items.length; i++) r.push([o.items[i][0], await dec(o.items[i][1])]); return r; }, restore:async function(){
     for (var i = 0; i < o.items.length; i++) {
       var k = o.items[i][0], v = await dec(o.items[i][1]); if (!/^(st|sm|meta):/.test(k) && k !== 'card') continue;
       if (k === 'card') {   // メモリーカードは、今あるセーブを残したまま混ぜる(同じ名前だけ上書き)
@@ -139,5 +144,6 @@ async function openBackup(f){
     }
   }};
 }
-window.PS2Store = {tx:tx, get:get, put:put, del:del, games:games, patch:patch, canCopy:canCopy, copyIn:copyIn, gameFile:gameFile, remove:remove, sweep:sweep, inspect:inspect, list:list, saveState:saveState, backup:backup, openBackup:openBackup};
+async function decode(f){ return (await openBackup(f)).items(); }
+window.PS2Store = {tx:tx, raw:raw, encode:encode, decode:decode, get:get, put:put, del:del, games:games, patch:patch, canCopy:canCopy, copyIn:copyIn, gameFile:gameFile, remove:remove, sweep:sweep, inspect:inspect, list:list, saveState:saveState, backup:backup, openBackup:openBackup};
 })();

@@ -1,7 +1,7 @@
 // PS2ポータブル: 一覧・メニュー・設定・画面のボタン。作りはPS1ポータブルと同じ。エミュレーターは engine.js、保存は store.js
 (function(){
 'use strict';
-var $ = function(id){ return document.getElementById(id); }, S = window.PS2Store;
+var $ = function(id){ return document.getElementById(id); }, S = window.PS2Store, Y = window.PS2Sync;
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function btn(text, fn, cls){ var b = el('button', cls, text); b.onclick = fn; return b; }
 function toast(t){ var e = $('toast'); e.textContent = t; e.className = 'on'; clearTimeout(toast.t); toast.t = setTimeout(function(){ e.className = ''; }, 2400); }
@@ -35,6 +35,7 @@ var DEF = [
     {k:'padStick', n:'コントローラーの左スティックを方向キーにも使う', d:'スティック専用のゲームで二重に動くときは切ってください', def:true}
   ]},
   {tab:'データ', global:true, items:[
+    {act:'sync', n:'端末どうしの同期', d:'', b:'…'},
     {act:'bkMake', n:'セーブのバックアップ', d:'セーブ、ジャケット、ゲームごとの設定を1つのファイルに書き出します', b:'書き出す'},
     {act:'bkLoad', n:'バックアップから戻す', d:'同じ場所のセーブは上書きされます', b:'選ぶ'},
     {act:'space', n:'使っている容量', d:'計算中…', b:'更新'},
@@ -69,7 +70,7 @@ function applyAll(){ Object.keys(BY).forEach(apply); }
 // ---------- 準備 ----------
 PS2.ready.then(function(){ return S.sweep().catch(function(){}); }, function(e){ $('homeMsg').textContent = e.message; $('btnAdd').disabled = true; blocked = true; });
 var blocked = false;
-PS2.idle = function(){ return !busy && $('sheet').hidden && $('settings').hidden; };
+PS2.idle = function(){ return !busy && !Y.state.busy && $('sheet').hidden && $('settings').hidden; };
 setInterval(function(){ $('wake').hidden = !(started && !paused && PS2.dead() && !document.hidden); }, 500);
 $('wake').onclick = PS2.unlock;
 
@@ -160,6 +161,7 @@ async function addGames(fs){
   }
   if (wakeLock) wakeLock.release().catch(function(){}); wakeLock = null; busy = false;
   if (!done && !bad.length && !big.length) bad.push('PS2のディスクのファイルが見つかりませんでした。');
+  if (done) setTimeout(syncNow, 0);
   $('homeMsg').textContent = bad.length ? '追加できなかったファイルがあります。\n' + bad.join('\n') : ''; if (done) toast(done + '本追加しました'); drawHome();
   if (big.length) sheet([el('h2', '', '端末に入りきりません'), el('p', '', big.map(function(g){ return titleOf(g) + '(' + gb(g.size) + ')'; }).join('\n') + '\n\n空き容量が足りないため、ゲームをアプリの中に入れられませんでした。空きを作ってからもう一度追加するか、中に入れずに一覧へ並べることもできます。その場合は、遊ぶたびに同じファイルを選びます。'),
     btn('中に入れずに並べる', async function(){ for (var i = 0; i < big.length; i++) { var h = await S.get('game:' + big[i].id); big[i].store = 'link'; await addInfo(big[i], h); } closeSheet(); drawHome(); }, 'pri'), btn('やめる', closeSheet)]);
@@ -175,7 +177,12 @@ function closeSheet(){ $('sheet').hidden = true; }
 $('sheet').onclick = function(e){ if (e.target === $('sheet')) closeSheet(); };
 function sheet(nodes){ nodes = nodes.filter(Boolean); var c = $('sheet').firstElementChild; c.textContent = ''; c.append.apply(c, nodes); $('sheet').hidden = false; c.scrollTop = 0; }
 async function tapGame(g){
-  if (busy) return toast('追加が終わるまで待ってください'); if (blocked) return; PS2.unlock();
+  if (busy) return toast('追加が終わるまで待ってください'); if (blocked || tapGame.wait) return; PS2.unlock();
+  if (Y.state.busy) {   // 新しいセーブが届いている途中なら、少しだけ待つ
+    tapGame.wait = true; sheet([el('h2', '', titleOf(g)), el('p', '', '新しいセーブを確認しています…')]); try { await Y.settle(4000); } finally { tapGame.wait = false; } closeSheet();
+    g = await S.get('game:' + g.id) || g;
+  }
+  if (g.gid && Y.state.conflicts.some(function(c){ return c.key.indexOf('st:' + g.gid + ':') === 0 || /^mc:/.test(c.key); })) return sheetConflict();
   var s = g.gid ? await S.list(g.gid).catch(function(){ return []; }) : [];
   if (!s.length && g.store !== 'link') return launch(g, null);
   sheet([el('h2', '', titleOf(g)), g.store === 'link' && el('p', '', 'このゲームは中に入れていないので、押したあとに「' + g.name + '」を選んでください。'),
@@ -192,6 +199,49 @@ async function sheetGame(g){
       sheet([el('h2', '', '名前を変える'), i, btn('決定', async function(){ await S.patch(g.id, {title:i.value.trim() || undefined}); closeSheet(); drawHome(); }, 'pri'), btn('やめる', closeSheet)]); i.focus();
     }),
     btn('ゲームを削除', async function(){ if (!confirm('「' + titleOf(g) + '」を削除しますか?\n(セーブは消えません)')) return; try { await S.remove(g); closeSheet(); drawHome(); } catch(e) { toast('削除できませんでした。' + errText(e)); } }, 'warn'), btn('閉じる', closeSheet)]);
+}
+
+// ---------- 同期 ----------
+Y.state.thumb = thumb;
+function syncText(){
+  var s = Y.state; if (!Y.on()) return s.err && s.err !== 'net' ? s.err : '';
+  if (s.busy) return '同期: ' + (s.note || '確認中…'); if (s.conflicts.length) return '同期: どちらのセーブを残すか選んでください(' + s.conflicts.length + '件)';
+  if (s.err === 'net') return '同期: つながりません。次につながったときに送ります'; if (s.err) return '同期: ' + s.err; return s.last ? '同期済み ' + when(s.last) : '';
+}
+Y.watch(function(){ var e = $('syncMsg'), t = syncText(); e.textContent = t; e.hidden = !t; e.disabled = Y.state.busy; if (!$('settings').hidden && syncText.row && syncText.row.isConnected) syncText.row.textContent = t || syncText.def; });
+$('syncMsg').onclick = function(){ if (!Y.on()) sheetLogin(); else if (Y.state.conflicts.length) sheetConflict(); else syncNow(); };
+async function syncNow(){
+  if (!Y.on() || started || $('home').hidden) return; var n = await Y.run('all'); if (started || $('home').hidden) return;
+  if (n) drawHome(); if (Y.state.conflicts.length && !busy && $('sheet').hidden && $('settings').hidden) sheetConflict();
+}
+function syncUp(){ if (Y.on() && !testRun) return Y.run('up'); }
+document.addEventListener('visibilitychange', function(){ if (!document.hidden && !started && !busy && (Date.now() - Y.state.last > 30000 || Y.state.err === 'net')) syncNow(); });
+window.addEventListener('online', function(){ if (started) syncUp(); else syncNow(); });
+function sheetLogin(){
+  var f = el('form'), m = el('input'), p = el('input'), msg = el('p', 'bad'), go = btn('ログイン', null, 'pri'); f.className = 'login';
+  m.type = 'email'; m.autocomplete = 'username'; m.placeholder = 'メールアドレス'; m.setAttribute('aria-label', 'メールアドレス'); m.required = true; m.value = Y.email();
+  p.type = 'password'; p.autocomplete = 'current-password'; p.placeholder = 'パスワード'; p.setAttribute('aria-label', 'パスワード'); p.required = true; go.type = 'submit'; msg.setAttribute('role', 'alert');
+  f.append(m, p, go); f.onsubmit = async function(e){
+    e.preventDefault(); go.disabled = true; go.textContent = 'ログイン中…'; msg.textContent = '';
+    try { await Y.login(m.value.trim(), p.value); } catch(x) { msg.textContent = x.kind === 'net' ? 'つながりませんでした。ネット接続を確認してください。' : errText(x); go.disabled = false; go.textContent = 'ログイン'; return; }
+    p.value = ''; closeSheet(); $('settings').hidden = true; drawHome(); toast('ログインしました'); syncNow();
+  };
+  sheet([el('h2', '', '端末どうしの同期'), el('p', '', '任務指令と同じメールアドレスとパスワードでログインします。セーブ、ジャケット、ゲームごとの設定が、ログインした端末どうしで自動でそろいます。ゲーム本体は、端末ごとに追加してください。'), f, msg, btn('やめる', closeSheet)]);
+}
+function slotName(k){ if (/^mc:/.test(k)) return 'ゲーム内のセーブ'; var s = k.split(':').pop(); return s === 'auto' ? '自動保存' : 'セーブ ' + s; }
+async function sheetConflict(){   // 両方の端末で進めていたとき、どちらを残すか選ぶ
+  var c = Y.state.conflicts[0]; if (!c) { closeSheet(); drawHome(); return syncNow(); }
+  var gs = await S.games().catch(function(){ return []; }), g = gs.filter(function(x){ return c.key.indexOf('st:' + x.gid + ':') === 0; })[0], n = Y.state.conflicts.length, mc = /^mc:/.test(c.key), newer = c.row.t > c.t ? 'cloud' : 'local';
+  var act = async function(list, side){
+    $('sheet').querySelectorAll('button').forEach(function(b){ b.disabled = true; });
+    try { for (var i = 0; i < list.length; i++) await Y.resolve(list[i], side || (list[i].row.t > list[i].t ? 'cloud' : 'local')); }
+    catch(e) { closeSheet(); toast('そろえられませんでした: ' + errText(e)); drawHome(); return syncNow(); }
+    sheetConflict();
+  };
+  sheet([el('h2', '', 'どちらのセーブを残す?'), el('p', '', (g ? titleOf(g) + '\n' : '') + slotName(c.key) + (mc ? '(' + c.key.slice(3) + ')' : '') + 'が、2つの端末で別々に進んでいます。選ばなかったほうは' + (/:auto$/.test(c.key) ? '消えます(この端末の分だけは「1つ前の自動保存」に残ります)。' : '消えます。')),
+    btn('この端末のセーブ(' + when(c.t) + ')' + (newer === 'local' ? ' 新しい' : ''), function(){ act([c], 'local'); }, newer === 'local' ? 'pri' : ''),
+    btn((c.row.dev === Y.dev ? 'もう1台の' + c.row.dev : c.row.dev || 'ほかの端末') + 'のセーブ(' + when(c.row.t) + ')' + (newer === 'cloud' ? ' 新しい' : ''), function(){ act([c], 'cloud'); }, newer === 'cloud' ? 'pri' : ''),
+    n > 1 && btn('残り' + n + '件を、全部新しいほうにする', function(){ act(Y.state.conflicts.slice()); }), btn('あとで決める', closeSheet)]);
 }
 
 // ---------- 起動 ----------
@@ -395,7 +445,7 @@ async function autoSave(){
 var snap = null, hiding = null;
 document.addEventListener('visibilitychange', function(){
   if (!started || leaving) return; releaseAll();
-  if (document.hidden) { if (!paused) PS2.pause(true); PS2.saveCard().catch(function(){}); if (!hiding && !$('play').hidden) hiding = autoSave().finally(function(){ hiding = null; }); }
+  if (document.hidden) { if (!paused) PS2.pause(true); PS2.saveCard().catch(function(){}); if (!hiding && !$('play').hidden) hiding = autoSave().then(syncUp).finally(function(){ hiding = null; }); }
   else if (!paused) PS2.pause(false);
 });
 window.addEventListener('pagehide', function(){ if (started) PS2.saveCard().catch(function(){}); });
@@ -416,7 +466,7 @@ async function drawSlots(){
     if (r && r.pic) { i.src = pic(r.pic); i.alt = ''; } t.append(el('b', '', x[1]), el('small', '', r ? when(r.t) : '空き'));
     if (!auto) d.append(btn('セーブ', async function(){
       if (r && !confirm(x[1] + '(' + when(r.t) + ')に上書きしますか?')) return; this.textContent = '保存中…'; lock(true);
-      try { await store(x[0], snap); toast(x[1] + ' に保存しました'); } catch(e) { toast('保存できませんでした: ' + errText(e)); } lock(false); drawSlots();
+      try { await store(x[0], snap); toast(x[1] + ' に保存しました'); syncUp(); } catch(e) { toast('保存できませんでした: ' + errText(e)); } lock(false); drawSlots();
     }));
     if (r) d.append(btn('ロード', async function(){ lock(true); try { await loadSlot(x[0]); closeMenu(); toast('ロードしました'); } catch(e) { toast('ロードできませんでした: ' + errText(e)); } lock(false); }));
     row.append(i, t, d); box.append(row);
@@ -440,7 +490,7 @@ function openSettings(t){
   if (typeof t === 'string') tabI = DEF.findIndex(function(x){ return x.tab === t; }); $('settings').hidden = false; $('settings').scrollTop = 0;
   $('setTitle').textContent = cur && !testRun ? '設定: ' + titleOf(cur) : '設定'; $('scopeRow').hidden = !cur || testRun; $('scope').checked = !!perGame(); drawSettings();
 }
-$('setClose').onclick = function(){ $('settings').hidden = true; if (!started) { cur = null; drawHome(); } };
+$('setClose').onclick = function(){ $('settings').hidden = true; if (!started) { cur = null; drawHome(); syncNow(); } };
 $('scope').onchange = async function(){
   if (this.checked) { var s = {}; Object.keys(BY).forEach(function(k){ s[k] = get(k); }); cur.settings = s; } else delete cur.settings;
   try { await S.patch(cur.id, {settings:cur.settings}); } catch(e) { toast('設定を保存できませんでした: ' + errText(e)); } applyAll(); drawSettings();
@@ -459,12 +509,15 @@ function drawSettings(){
   });
   if (tabs[tabI].tab !== 'データ') $('setPane').append(btn('この画面の設定を最初に戻す', function(){ tabs[tabI].items.forEach(function(i){ if (i.k) put(i.k, i.def); }); drawSettings(); }));
 }
-var INIT = { offline: async function(sm){
+var INIT = { sync: function(sm, row){
+  syncText.def = Y.on() ? 'ログイン中' : 'iPad・iPhone・PCで、セーブを自動でそろえます'; syncText.row = sm; sm.textContent = syncText() || syncText.def; var b = row.querySelector('button'); b.textContent = Y.on() ? '今すぐ' : 'ログイン';
+  if (Y.on()) row.append(btn('ログアウト', function(){ if (!confirm('ログアウトしますか?\n(この端末のセーブは残ります)')) return; Y.logout(); drawSettings(); }));
+}, offline: async function(sm){
   try { var ks = (await caches.keys()).filter(function(k){ return /^ps2trial-app-/.test(k); }), ok = false; for (var i = 0; i < ks.length; i++) { var c = await caches.open(ks[i]), m = await Promise.all(['index.html','engine.js','Play.js','Play.wasm','audio.js','tier2.js'].map(function(f){ return c.match(f); })); if (m.every(Boolean)) ok = true; }
     sm.textContent = ok ? 'できています。ネットがなくても遊べます' : 'まだです。ネットにつないで、このページを開き直してください'; } catch(e) { sm.textContent = '確認できません'; }
 }, space: async function(sm){ try { var q = await navigator.storage.estimate(); sm.textContent = 'このサイト全体で ' + gb(q.usage) + ' / 使える上限 ' + gb(q.quota); } catch(e) { sm.textContent = '確認できません'; } } };
 var ACT = {
-  layout:openEditor, help:help, space:function(sm){ INIT.space(sm); }, offline:function(sm){ INIT.offline(sm); }, bkLoad:function(){ $('bkFile').click(); },
+  layout:openEditor, help:help, sync:function(){ if (!Y.on()) return sheetLogin(); $('settings').hidden = true; drawHome(); syncNow(); }, space:function(sm){ INIT.space(sm); }, offline:function(sm){ INIT.offline(sm); }, bkLoad:function(){ $('bkFile').click(); },
   test: async function(){ PS2.unlock(); try { var r = await fetch('test.elf'); if (!r.ok) throw 0; $('settings').hidden = true; launch({id:'test', name:'動作テスト.elf', size:1}, null, new File([await r.blob()], 'test.elf')); } catch(e) { toast('テスト用プログラムを読み込めませんでした'); } },
   bkMake: async function(sm){
     sm.textContent = '作っています…';
@@ -480,5 +533,5 @@ $('bkFile').onchange = async function(e){
   try { var o = await S.openBackup(f); if (!confirm(when(o.created) + ' のバックアップ(場面のセーブ ' + o.states + '件)を戻します。\n同じ場所のセーブは上書きされます。よろしいですか?')) return;
     toast('戻しています…'); await o.restore(); toast('戻しました'); drawHome(); } catch(x) { toast('戻せませんでした: ' + errText(x)); }
 };
-drawHome();
+drawHome(); Y.state.conflicts = []; syncNow();
 })();

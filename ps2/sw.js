@@ -1,7 +1,7 @@
 // PS2エミュレーターはマルチスレッドを使うため、ページに「分離」の設定(COOP/COEP)が要る。
 // GitHub Pagesでは設定できないので、ここで付け足す。
-const APP = 'ps2trial-app-v15';
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'engine.js', 'store.js', 'copy.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'gltest.js', 'tier2.js', 'audio.js', 'codes.json', 'Play.js', 'Play.wasm', 'test.elf', '../portable/shared.js'];
+const APP = 'ps2trial-app-v16';
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'engine.js', 'store.js', 'sync.js', 'copy.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'gltest.js', 'tier2.js', 'audio.js', 'codes.json', 'Play.js', 'Play.wasm', 'test.elf', '../portable/shared.js'];
 // 版ごとに全部のファイルをそろえてから使う。遊んでいる途中で入れ替わらないよう、切り替えはページから頼まれたときだけ
 self.addEventListener('install', (e) => e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL.map((u) => new Request(u, {cache:'reload'}))))));
 self.addEventListener('message', (e) => { if (e.data === 'go') self.skipWaiting(); });

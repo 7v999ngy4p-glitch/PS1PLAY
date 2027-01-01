@@ -25,6 +25,7 @@
     </div>
   </header>
   <nav class="tabs" role="tablist"><button role="tab" data-sort="last" aria-selected="true">最近遊んだ順</button><button role="tab" data-sort="name" aria-selected="false">名前順</button></nav>
+  <button id="syncMsg" hidden></button>
   <p id="homeMsg" role="status"></p>
   <section id="grid" aria-label="ゲーム"></section>
   <section id="empty" hidden>
@@ -80,7 +81,7 @@
 <input type="file" id="coverFile" accept="image/*" hidden>
 <input type="file" id="bkFile" accept="*/*" hidden>
 <script src="../portable/shared.js"></script>
-<script src="store.js"></script>
+<script src="store.js"></script><script src="sync.js"></script>
 <script src="Play.js"></script>
 <script src="engine.js"></script>
 <script src="app.js"></script>

@@ -83,10 +83,13 @@ details{margin:14px 0}summary{cursor:pointer;min-height:44px;display:flex;align-
 .sw::after{content:"";position:absolute;left:3px;top:3px;width:26px;height:26px;border-radius:50%;background:#fff;transition:left .15s}.sw:checked{background:var(--accent)}.sw:checked::after{left:23px}
 #sheet{position:fixed;inset:0;z-index:60;background:#000a;display:flex;align-items:flex-end;justify-content:center}
 #sheet .card{background:var(--panel);width:100%;max-width:520px;max-height:88vh;overflow:auto;border-radius:14px 14px 0 0;padding:20px 20px calc(var(--sb) + 20px);display:grid;gap:10px}
-#sheet h2{overflow-wrap:anywhere}#sheet p{margin:0;color:var(--dim);white-space:pre-line}#sheet input[type=text]{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:11px;width:100%;font-size:16px}
+#sheet h2{overflow-wrap:anywhere}#sheet p{margin:0;color:var(--dim);white-space:pre-line}#sheet input[type=text],.login input{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:11px;width:100%;font-size:16px}
 .res{border-left:3px solid var(--line);padding-left:12px}.res.ok{border-color:var(--ok)}.res.warn{border-color:var(--accent)}.res.bad{border-color:var(--bad)}.res ul{margin:4px 0;padding-left:18px;color:var(--dim);font-size:13px;overflow-wrap:anywhere}
 #logText{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,Menlo,monospace;user-select:text;-webkit-user-select:text}
 #toast{position:fixed;left:50%;bottom:calc(var(--sb) + 26px);transform:translateX(-50%);z-index:90;background:#000d;padding:10px 18px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;width:max-content;max-width:90vw}#toast.on{opacity:1}
 @media(min-width:700px){#sheet{align-items:center}#sheet .card{border-radius:14px}}
 @media(max-width:699px){.menuGrid,.setBody{grid-template-columns:minmax(0,1fr);gap:16px}.cmds{order:-1;display:grid;grid-template-columns:1fr 1fr}.cmds #mResume,.cmds #mExit{grid-column:1/-1}.cmds button{text-align:center}
  #setTabs{flex-direction:row;overflow-x:auto}#setTabs button{flex:none}.slot{grid-template-columns:88px minmax(0,1fr)}.slot .pic{width:88px}.slot .do{grid-column:1/-1}.slot .do button{flex:1}.row input[type=range]{width:110px}}
+
+#syncMsg{display:block;background:none;border:0;padding:6px 0;min-height:36px;color:var(--dim);font-size:13px;text-align:left}#syncMsg[hidden]{display:none}#syncMsg:disabled{opacity:1}
+.login{display:grid;gap:10px}#sheet p.bad{color:var(--bad)}#sheet p.bad:empty{display:none}
